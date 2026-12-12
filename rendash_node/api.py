@@ -13,7 +13,8 @@ from urllib.parse import unquote, urlsplit
 
 from . import __version__
 from .discovery import LAN_PROOF
-from .jobs import JobError, TERMINAL
+from .jobs import CHUNK_BYTES, JobError, TERMINAL
+from .outputs import OutputError, locations, output_parent
 
 LOG = logging.getLogger("rendash")
 
@@ -131,9 +132,16 @@ class Handler(BaseHTTPRequestHandler):
                 jobs = store.list()
                 return self.reply({"name": "Rendash", "version": __version__, "api_version": 1, "package_schemas": [1, 2],
                                    "status": "Busy" if any(j["status"] not in TERMINAL and j["committed"] for j in jobs) else "Online",
-                                   "max_upload_bytes": self.server.config.max_upload_bytes,
+                                   "max_upload_bytes": self.server.config.max_upload_bytes, "upload_chunk_bytes": CHUNK_BYTES,
                                    "lan_access": bool(self.server.lan_network),
+                                   "output_locations": list(locations(store.config).values()),
                                    "gpu_backend": self.server.config.gpu_backend, **self.server.info})
+            if parts == ["v1", "outputs", "check"] and method == "POST":
+                body = self.body()
+                if not isinstance(body, dict):
+                    raise JobError("Expected a JSON object.")
+                path = output_parent(store.config, body.get("output_location", "default"), body.get("output_subfolder", ""))
+                return self.reply({"path": str(path)})
             if parts == ["v1", "jobs"]:
                 if method == "GET":
                     return self.reply({"jobs": store.list()})
@@ -146,6 +154,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(store.get(job_id))
                 if len(parts) == 4:
                     action = parts[3]
+                    if action == "upload-chunk" and method == "PUT":
+                        size = self.length(CHUNK_BYTES)
+                        numbers = [self.headers.get(h, "") for h in ("X-Upload-Offset", "X-Upload-Size")]
+                        if not all(re.fullmatch(r"[0-9]{1,20}", v) for v in numbers):
+                            raise JobError("Invalid upload range.")
+                        return self.reply(store.receive_chunk(job_id, self.rfile, size, *map(int, numbers),
+                            self.headers.get("X-Content-SHA256", ""), self.headers.get("X-Chunk-SHA256", "")))
+                    if action == "verify-upload" and method == "POST":
+                        self.body()
+                        return self.reply(store.finish_chunks(job_id))
                     if action == "upload" and method == "PUT":
                         size = self.length(self.server.config.max_upload_bytes)
                         store.receive(job_id, self.rfile, size, self.headers.get("X-Content-SHA256", ""))
@@ -173,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                     with path.open("rb") as f:
                         return self.stream(f, path.stat().st_size, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
             raise JobError("API route not found.", 404)
+        except OutputError as exc:
+            self.reply({"error": str(exc)}, 409)
         except JobError as exc:
             self.reply({"error": str(exc)}, exc.status)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):

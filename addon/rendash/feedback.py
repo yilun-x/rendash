@@ -44,7 +44,14 @@ def render_feedback(job):
     """Samples/Remaining in Blender's own log refer to the current frame/layer."""
     detail = job.get("detail", "")
     samples = re.search(r"\bSample (\d+)/(\d+)", detail)
-    remaining = re.search(r"\bRemaining:([\d:.]+)", detail)
+    remaining = re.search(r"\bRemaining:\s*([\d:.]+)", detail)
+    if job["status"] == "Rendering" and job.get("kind") == "ANIMATION" and job.get("total_frames"):
+        total = job["total_frames"]
+        saved = job.get("saved_frames", 0)
+        partial = min(1, int(samples[1]) / int(samples[2])) if samples and int(samples[2]) else 0
+        factor = min(1, (saved + partial) / total)
+        label = "Rendering frame %s" % job["current_frame"] if "current_frame" in job else "Starting render"
+        return factor, f"{label} · {int(factor * 100)}%", ""
     if samples and int(samples[2]) > 0 and job["status"] == "Rendering":
         return (min(1, int(samples[1]) / int(samples[2])),
                 "Current samples: %s / %s" % samples.groups(),

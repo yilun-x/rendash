@@ -31,7 +31,16 @@ def drain():
 
 assert bpy.ops.rendash.test_connection() == {"FINISHED"}
 drain()
+destination = Path(root / "Client Work").resolve()
+location = next(item for item in rendash._state["health"]["output_locations"] if item["path"] == str(destination))
+assert bpy.ops.rendash.choose_output(location=location["id"]) == {"FINISHED"}
+bpy.context.scene.rendash_output_subfolder = "Film A/Shot 010"
 original = bpy.data.filepath
+bpy.ops.wm.save_as_mainfile(filepath=original)
+bpy.ops.wm.open_mainfile(filepath=original)
+assert bpy.context.scene.rendash_output_location == location["id"]
+assert bpy.context.scene.rendash_output_subfolder == "Film A/Shot 010"
+bpy.context.window_manager.rendash.kind = "ANIMATION"
 image = bpy.data.images.get("External texture")
 assert not image.packed_file
 assert bpy.ops.rendash.submit() == {"FINISHED"}
@@ -55,7 +64,13 @@ while time.monotonic() < deadline:
 assert settings.jobs[0].status == "Completed", settings.jobs[0].error
 bpy.ops.rendash.job_action(action="files")
 drain()
-assert len(rendash._state["files"]) == 1
+assert len(rendash._state["files"]) == 2
+assert settings.jobs[0].saved_frames == settings.jobs[0].total_frames == 2
+path = Path(settings.jobs[0].output_path)
+assert path == destination / "Film A/Shot 010/Render 001"
+assert sorted(f.name for f in path.glob("*.png")) == ["frame_000001.png", "frame_000002.png"]
+assert not (root / "downloads").exists()
+assert bpy.ops.rendash.job_action(action="copy_path") == {"FINISHED"}
 bpy.ops.rendash.job_action(action="download")
 drain()
 images = list((root / "downloads").rglob("*.png"))

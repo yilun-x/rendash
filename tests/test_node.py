@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from rendash_node.outputs import OutputError, locations, output_parent
 from rendash_node.api import Server
 from rendash_node.config import Config
 from rendash_node.jobs import JobError, JobStore, validate_options
@@ -47,6 +48,47 @@ class StoreTests(unittest.TestCase):
     def upload(self, job, blob=None):
         blob = package() if blob is None else blob
         self.store.receive(job["id"], io.BytesIO(blob), len(blob), hashlib.sha256(blob).hexdigest())
+
+    def test_output_versions_survive_job_cleanup_and_node_restart(self):
+        options = {"output_location": "default", "output_subfolder": "Film A/Shot 010"}
+        first, second = (self.store.create(options) for _ in range(2))
+        first_folder, second_folder = (Path(job["output_path"]) for job in (first, second))
+        self.assertEqual(first_folder.name, "Render 001")
+        self.assertEqual(second_folder.name, "Render 002")
+        image = second_folder / "frame_000001.png"
+        image.write_bytes(b"second render")
+        self.store.update(second["id"], status="Completed")
+        restored = JobStore(self.config)
+        self.assertEqual(restored.file(second["id"], image.name), image)
+        import shutil
+        shutil.rmtree(restored.directory(second["id"]))
+        self.assertEqual(image.read_bytes(), b"second render")
+
+    def test_offline_drive_and_invalid_subfolders(self):
+        root = Path(self.temp.name).resolve() / "Client Work"
+        self.config.output_folders = (str(root),)
+        key = next(key for key in locations(self.config) if key != "default")
+        with self.assertRaisesRegex(OutputError, "Reconnect the drive"):
+            self.store.create({"output_location": key})
+        self.assertFalse(root.exists())
+        root.mkdir()
+        for subfolder in ("../outside", "C:/escape", "/absolute", "NUL.txt", "A/Render 001", "A/..", "A:stream"):
+            with self.subTest(subfolder=subfolder), self.assertRaises(OutputError):
+                output_parent(self.config, key, subfolder)
+        (root / "link").symlink_to(Path(self.temp.name), target_is_directory=True)
+        with self.assertRaises(OutputError):
+            self.store.create({"output_location": key, "output_subfolder": "link/new"})
+
+    def test_missing_render_folder_cannot_serve_a_later_job(self):
+        options = {"output_location": "default"}
+        job = self.store.create(options)
+        path = Path(job["output_path"])
+        path.rename(path.with_name("Moved"))
+        new_job = self.store.create(options)
+        self.assertEqual(new_job["output_path"], str(path))
+        self.store.update(job["id"], status="Completed")
+        with self.assertRaisesRegex(OutputError, "different render"):
+            self.store.files(job["id"])
 
     def test_upload_needs_explicit_commit_and_commit_is_idempotent(self):
         job = self.store.create({"name": "Hello"})
@@ -317,6 +359,46 @@ class APITests(unittest.TestCase):
         self.client.download(job["id"], None, bundle)
         with zipfile.ZipFile(bundle) as z:
             self.assertEqual(z.read(files[0]["name"]), content)
+
+    def test_large_chunk_upload_recovers_a_lost_ack_and_verifies_before_commit(self):
+        from rendash_node.jobs import CHUNK_BYTES
+        import os
+        job = self.store.create({"name": "Lost upload reply"})
+        path = Path(self.temp.name) / "large.zip"
+        path.write_bytes(os.urandom(2 * CHUNK_BYTES + 73))
+        offsets = []
+        original = self.store.receive_chunk
+        def drop_ack(job_id, stream, size, offset, total, digest, chunk_digest):
+            result = original(job_id, stream, size, offset, total, digest, chunk_digest)
+            offsets.append(offset)
+            if len(offsets) == 2:
+                raise ConnectionResetError("Lost acknowledgement after accepting chunk")
+            return result
+        with patch.object(self.store, "receive_chunk", side_effect=drop_ack):
+            result = self.client.upload(job["id"], path, chunk_size=CHUNK_BYTES)
+        self.assertTrue(result["uploaded"])
+        self.assertFalse(result["committed"])
+        self.assertEqual(offsets, [0, CHUNK_BYTES, CHUNK_BYTES, 2 * CHUNK_BYTES])
+        self.assertEqual((self.store.directory(job["id"]) / "project.zip").read_bytes(), path.read_bytes())
+
+    def test_partial_chunk_cannot_be_committed_and_bad_whole_checksum_is_rejected(self):
+        from rendash_node.jobs import CHUNK_BYTES
+        job_id = self.store.create({})["id"]
+        block = b"a" * CHUNK_BYTES
+        checksum = hashlib.sha256(block).hexdigest()
+        total = CHUNK_BYTES + 1
+        args = (job_id, io.BytesIO(block), len(block), 0, total, checksum, checksum)
+        self.store.receive_chunk(*args)
+        with self.assertRaises(JobError):
+            self.store.commit(job_id)
+        restored = JobStore(self.config)
+        self.assertEqual(restored.get(job_id)["upload_offset"], CHUNK_BYTES)
+        restored.receive_chunk(job_id, io.BytesIO(b"a"), 1, CHUNK_BYTES, total, checksum, hashlib.sha256(b"a").hexdigest())
+        with self.assertRaisesRegex(JobError, "checksum mismatch"):
+            restored.finish_chunks(job_id)
+        self.assertFalse(restored.get(job_id)["uploaded"])
+        restored.cancel(job_id)
+        self.assertFalse((restored.directory(job_id) / "chunks.part").exists())
 
     def test_malformed_json_and_invalid_paths(self):
         headers = self.client.headers()

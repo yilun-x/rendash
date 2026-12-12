@@ -37,6 +37,13 @@ def submit_snapshot(client, blender, snapshot, options, notify, stopped):
     problem = version_problem(options.get("blender_version"), health.get("blender_version"))
     if problem:
         raise ClientError(problem)
+    options = dict(options)
+    if health.get("output_locations"):
+        options.setdefault("output_location", "default")
+        notify({"stage": "CONNECTING", "title": "Checking output folder on render PC", "fraction": None})
+        client.request("POST", "outputs/check", {key: options[key] for key in ("output_location", "output_subfolder") if key in options})
+    elif options.pop("output_location", "default") != "default" or options.pop("output_subfolder", ""):
+        raise ClientError("Update the Windows Rendash node to 0.3.0 or newer to use this project's output folder.")
     prepare_project(blender, snapshot, archive, notify, stopped, options)
     with zipfile.ZipFile(archive) as package:
         schema = json.loads(package.read("manifest.json"))["schema"]
@@ -52,7 +59,7 @@ def submit_snapshot(client, blender, snapshot, options, notify, stopped):
             "job_id": job_id, "fraction": None})
     committing = False
     try:
-        client.upload(job_id, archive, stopped=stopped, feedback=notify)
+        client.upload(job_id, archive, stopped=stopped, feedback=notify, chunk_size=health.get("upload_chunk_bytes", 0))
         notify({"stage": "COMMITTING", "title": "Upload verified; confirming render submission", "fraction": None})
         committing = True
         return client.request("POST", "jobs/" + job_id + "/commit", {})
@@ -63,6 +70,11 @@ def submit_snapshot(client, blender, snapshot, options, notify, stopped):
             if committing:
                 raise SubmissionUnconfirmed("Upload sent, but submission could not be confirmed. Refresh Jobs before submitting again. Job: " + job_id) from original
             raise original
+        if job.get("uploaded") and not job["committed"] and not stopped():
+            try:
+                return client.request("POST", "jobs/" + job_id + "/commit", {})
+            except ClientError as exc:
+                raise SubmissionUnconfirmed("The node verified the upload. Click Check Submission to confirm the render.") from exc
         if job["committed"]:
             return job  # A lost commit response is a confirmed success on readback.
         try:

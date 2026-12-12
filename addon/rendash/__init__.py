@@ -1,5 +1,5 @@
 bl_info = {
-    "name": "Rendash", "author": "Rendash contributors", "version": (0, 2, 0),
+    "name": "Rendash", "author": "Rendash contributors", "version": (0, 3, 1),
     "blender": (4, 2, 0), "location": "3D Viewport > Sidebar > Rendash",
     "description": "Render remotely. Keep creating locally.", "category": "Render",
 }
@@ -122,6 +122,9 @@ class RENDASH_Job(bpy.types.PropertyGroup):
     error: StringProperty()
     created_at: StringProperty()
     device_info: StringProperty()
+    output_path: StringProperty()
+    saved_frames: IntProperty(default=-1)
+    total_frames: IntProperty()
     progress: IntProperty(min=0, max=100)
     render_factor: FloatProperty(default=-1)
     render_label: StringProperty()
@@ -137,6 +140,28 @@ class RENDASH_Settings(bpy.types.PropertyGroup):
                                                 ("GPU", "GPU", "Require the node's GPU for Cycles; no CPU fallback"),
                                                 ("CPU", "CPU (Cycles)", "Use CPU rendering")])
     result_index: IntProperty(default=0, min=0)
+
+
+class RENDASH_OT_choose_output(bpy.types.Operator):
+    bl_idname = "rendash.choose_output"
+    bl_label = "Choose output folder"
+    location: StringProperty()
+
+    def execute(self, context):
+        if not any(item["id"] == self.location for item in _state["health"].get("output_locations", [])):
+            self.report({"ERROR"}, "Reconnect to refresh the available output folders.")
+            return {"CANCELLED"}
+        context.scene.rendash_output_location = self.location
+        return {"FINISHED"}
+
+
+class RENDASH_MT_outputs(bpy.types.Menu):
+    bl_label = "Save on render PC"
+
+    def draw(self, context):
+        for item in _state["health"].get("output_locations", []):
+            button = self.layout.operator("rendash.choose_output", text=item["label"] + " · " + item["path"])
+            button.location = item["id"]
 
 
 class RENDASH_UL_jobs(bpy.types.UIList):
@@ -287,6 +312,8 @@ class RENDASH_OT_submit(bpy.types.Operator):
                        "blender_version": bpy.app.version_string,
                        "frame": scene.frame_current, "frame_start": scene.frame_start,
                        "frame_end": scene.frame_end, "frame_step": scene.frame_step}
+            options["output_location"] = scene.rendash_output_location
+            options["output_subfolder"] = scene.rendash_output_subfolder
             problem = scene_problem(scene, settings.device)
             if problem:
                 raise ClientError(problem)
@@ -353,6 +380,10 @@ class RENDASH_OT_action(bpy.types.Operator):
         if not job:
             return {"CANCELLED"}
         job_id, action = job.job_id, self.action
+        if action == "copy_path":
+            context.window_manager.clipboard = job.output_path
+            self.report({"INFO"}, "Render PC path copied.")
+            return {"FINISHED"}
         try:
             c = client()
             c.validate_job_id(job_id)
@@ -395,6 +426,9 @@ def draw_submission(layout):
     data = _state["submission"]
     if not data:
         return
+    if data["stage"] == "SUBMITTED":
+        layout.label(text="Accepted · You can close Blender", icon="CHECKMARK")
+        return
     box = layout.box()
     stage = data["stage"]
     failed = stage in {"FAILED", "UNKNOWN"}
@@ -418,7 +452,7 @@ def draw_submission(layout):
         if idle > 5:
             wrapped(box, "No new upload data for %s. Waiting for the connection…" % duration_text(idle))
     elif stage in {"SAVING", "CONNECTING", "PACKING", "CREATING", "CHECKSUM"}:
-        box.label(text="Not submitted to node yet.")
+        box.label(text="Keep Blender open until accepted.")
         if stage == "SAVING":
             wrapped(box, "Blender may pause while saving a large snapshot.")
         elif stage == "PACKING":
@@ -435,9 +469,14 @@ def draw_submission(layout):
         elif "Missing resources:" in data["error"]:
             box.operator("file.find_missing_files", text="Find Missing Files", icon="FILE_FOLDER")
             wrapped(box, "Choose the folder containing your source files, then submit again.")
+        elif "folder" in data["error"].lower() and _state["health"].get("output_locations"):
+            box.menu("RENDASH_MT_outputs", text="Choose another folder", icon="FILE_FOLDER")
+            wrapped(box, "Check the project subfolder below, then click Submit Render again.")
         else:
             wrapped(box, "After making the change, click Submit Render again.")
         box.operator("rendash.copy_submission_error", text="Copy Error", icon="COPYDOWN")
+    if stage == "UPLOADING":
+        box.label(text="Keep Blender open until accepted.")
     if stage not in {"SUBMITTED", "FAILED", "UNKNOWN"}:
         box.label(text="Elapsed: " + duration_text(time.monotonic() - data["started"]))
         if fraction is None:
@@ -508,6 +547,18 @@ class RENDASH_PT_panel(bpy.types.Panel):
         scene = context.scene
         submit.label(text=("Current frame: %s" % scene.frame_current if settings.kind == "STILL" else
                            "Frames: %s–%s · Step %s" % (scene.frame_start, scene.frame_end, scene.frame_step)))
+        locations = _state["health"].get("output_locations")
+        if locations:
+            selected = next((item for item in locations if item["id"] == scene.rendash_output_location), None)
+            submit.label(text="Save on render PC")
+            submit.menu("RENDASH_MT_outputs", text=selected["label"] if selected else "Choose another folder", icon="FILE_FOLDER")
+            if selected:
+                wrapped(submit, selected["path"])
+            else:
+                wrapped(submit, "This project's saved location is unavailable on this node.")
+            submit.prop(scene, "rendash_output_subfolder")
+        else:
+            wrapped(submit, "Update the Windows node to choose a render folder. The current node uses its task folder.")
         if not bpy.data.filepath:
             wrapped(submit, "Save this project before submitting a render.")
             submit.operator("wm.save_as_mainfile", text="Save Project", icon="FILE_TICK")
@@ -522,7 +573,8 @@ class RENDASH_PT_panel(bpy.types.Panel):
         if job:
             detail = layout.box()
             detail.label(text=job.status + " · " + job.created_at[:19].replace("T", " ") + " UTC")
-            wrapped(detail, job.detail)
+            if job.status not in {"Rendering", "Completed"}:
+                wrapped(detail, job.detail)
             if job.status == "Rendering":
                 if job.render_factor >= 0:
                     detail.progress(factor=job.render_factor, type="BAR", text=job.render_label)
@@ -530,8 +582,19 @@ class RENDASH_PT_panel(bpy.types.Panel):
                     wrapped(detail, job.render_label)
                 if job.render_eta:
                     wrapped(detail, job.render_eta)
+            if job.total_frames and job.saved_frames >= 0:
+                if job.total_frames == 1 and job.saved_frames == 1:
+                    label = "Image saved on render PC"
+                elif job.total_frames == 1:
+                    label = "Image not saved yet"
+                else:
+                    label = f"{job.saved_frames} / {job.total_frames} frames saved on render PC"
+                detail.label(text=label, icon="CHECKMARK" if job.saved_frames == job.total_frames else "FILE_IMAGE")
             if job.device_info:
                 wrapped(detail, "Device: " + job.device_info)
+            if job.output_path:
+                wrapped(detail, job.output_path)
+                detail.operator("rendash.job_action", text="Copy Windows Path", icon="COPYDOWN").action = "copy_path"
             if job.error:
                 wrapped(detail, "Error: " + job.error)
                 if job.status == "Failed":
@@ -631,8 +694,10 @@ def timer():
                 settings.jobs.clear()
                 for index, data in enumerate(value):
                     item = settings.jobs.add()
-                    for key in ("name", "status", "detail", "error", "created_at"):
+                    for key in ("name", "status", "detail", "error", "created_at", "output_path"):
                         setattr(item, key, data.get(key, ""))
+                    item.saved_frames = data.get("saved_frames", -1)
+                    item.total_frames = data.get("total_frames", 0)
                     item.job_id = data["id"]
                     item.progress = max(0, min(100, int(data["progress"] * 100)))
                     factor, item.render_label, item.render_eta = render_feedback(data)
@@ -714,7 +779,7 @@ def timer():
 classes = (RENDASH_Preferences, RENDASH_Job, RENDASH_Settings, RENDASH_UL_jobs,
            RENDASH_OT_test, RENDASH_OT_pair, RENDASH_OT_discover, RENDASH_OT_connect_lan,
            RENDASH_OT_refresh, RENDASH_OT_submit, RENDASH_OT_action,
-           RENDASH_OT_copy_error, RENDASH_PT_panel)
+           RENDASH_OT_choose_output, RENDASH_MT_outputs, RENDASH_OT_copy_error, RENDASH_PT_panel)
 
 
 def register():
@@ -727,6 +792,9 @@ def register():
         _events.get_nowait()
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.rendash_output_location = StringProperty(name="Output location", default="default")
+    bpy.types.Scene.rendash_output_subfolder = StringProperty(name="Project subfolder",
+        description="Optional folder inside the selected location, for example Film A/Shot 010. Save your project to remember it")
     bpy.types.WindowManager.rendash = bpy.props.PointerProperty(type=RENDASH_Settings)
     bpy.app.timers.register(timer, first_interval=0.2, persistent=True)
 
@@ -739,6 +807,8 @@ def unregister():
         _state["pending_capture"][1]()  # stop flag makes deferred capture release its temporary folder.
         _state["pending_capture"] = None
     end_submission_progress()
+    del bpy.types.Scene.rendash_output_location
+    del bpy.types.Scene.rendash_output_subfolder
     del bpy.types.WindowManager.rendash
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

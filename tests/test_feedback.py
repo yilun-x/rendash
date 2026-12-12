@@ -34,9 +34,15 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(events[-1]["fraction"], 1)
         self.assertEqual(events[-1]["remaining"], 0)
 
+    def test_animation_sample_progress_is_relative_to_the_entire_job(self):
+        progress, label, _ = feedback.render_feedback({"status": "Rendering", "kind": "ANIMATION",
+            "current_frame": 13, "detail": "Sample 32/64", "saved_frames": 1, "total_frames": 4})
+        self.assertEqual(progress, 0.375)
+        self.assertIn("frame 13", label)
+
     def test_render_feedback_uses_blenders_samples_and_frame_estimate(self):
         result = feedback.render_feedback({"status": "Rendering", "kind": "STILL", "progress": 0,
-                                           "detail": "Time:00:02.50 | Remaining:00:00.65 | Sample 144/256"})
+                                           "detail": "Time:00:02.50 | Remaining: 00:00.65 | Sample 144/256"})
         self.assertEqual(result[0], 144 / 256)
         self.assertIn("current frame", result[2])
         self.assertIsNone(feedback.render_feedback({"status": "Rendering", "kind": "STILL", "detail": "Starting Blender"})[0])

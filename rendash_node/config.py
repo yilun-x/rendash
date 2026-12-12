@@ -90,7 +90,12 @@ class Config:
     lan_host: str = ""
     allowed_networks: tuple = ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
 
+    output_folders: tuple = ()
+
     def validate(self):
+        if (not isinstance(self.output_folders, (list, tuple)) or len(self.output_folders) > 32 or
+                any(not isinstance(p, str) or not Path(p).is_absolute() for p in self.output_folders)):
+            raise ValueError("Select up to 32 absolute output folders in Windows Setup.")
         if not Path(self.blender).is_file():
             raise ValueError("Blender executable not found. Run setup and choose blender.exe.")
         if len(self.token) < 32 or any(character in self.token for character in "\r\n"):

@@ -38,12 +38,14 @@ class BlenderIntegration(unittest.TestCase):
         self.assertIn("RENDASH_ADDON_CHECK_OK", self.run_blender(ROOT / "tests/blender_addon_check.py"))
 
     def test_distribution_zip_install(self):
-        archive = ROOT / "dist/rendash-addon-0.2.0.zip"
+        archive = ROOT / "dist/rendash-addon-0.3.1.zip"
         if not archive.exists():
             self.skipTest("Run python3 tools/build.py first")
         with tempfile.TemporaryDirectory(prefix="rendash-install-") as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
+            (root / "config").mkdir()
+            (root / "extensions").mkdir()
             result = subprocess.run([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                      "--python-exit-code", "20", "--python", str(ROOT / "tests/blender_install_check.py"),
                                      "--", str(archive)],
@@ -59,6 +61,9 @@ class BlenderIntegration(unittest.TestCase):
             root = Path(directory)
             self.run_blender(ROOT / "tests/blender_fixture.py", root)
             config = Config(BLENDER, str(root / "data"), "b" * 43, port=0)
+            destination = (root / "Client Work").resolve()
+            destination.mkdir()
+            config.output_folders = (str(destination),)
             store = JobStore(config)
             server = Server(config, store, {"blender_version": "test", "devices": []})
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -68,6 +73,34 @@ class BlenderIntegration(unittest.TestCase):
                 output = self.run_blender(ROOT / "tests/blender_operator_check.py", root,
                                           server.server_address[1], config.token)
                 self.assertIn("RENDASH_OPERATOR_CHECK_OK", output)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+                store.stop()
+
+    def test_quit_blender_after_acceptance_and_reopen_for_finished_frames(self):
+        with tempfile.TemporaryDirectory(prefix="rendash-exit-") as directory:
+            root = Path(directory)
+            self.run_blender(ROOT / "tests/blender_fixture.py", root)
+            config = Config(BLENDER, str(root / "node"), "q" * 43, port=0)
+            store = JobStore(config)
+            server = Server(config, store, {"blender_version": "test"})
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                script = ROOT / "tests/blender_reconnect_check.py"
+                args = (root, server.server_port, config.token)
+                self.assertIn("RENDASH_RECONNECT_OK", self.run_blender(script, *args, "submit"))
+                job_id = (root / "accepted-id").read_text()
+                self.assertEqual(store.get(job_id)["status"], "Queued")
+                # The submitting Blender process has exited before any frame starts.
+                store.start()
+                deadline = time.monotonic() + 90
+                while store.get(job_id)["status"] not in TERMINAL and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(store.get(job_id)["status"], "Completed", store.logs(job_id))
+                self.assertIn("RENDASH_RECONNECT_OK", self.run_blender(script, *args, "reopen"))
             finally:
                 server.shutdown()
                 server.server_close()
@@ -111,6 +144,8 @@ class BlenderIntegration(unittest.TestCase):
                 job = wait(job_id)
                 self.assertEqual(job["status"], "Completed", job.get("error", "") + store.logs(job_id))
                 self.assertEqual(job["devices"][0]["type"], "CPU")
+                self.assertRegex(store.logs(job_id), r"Sample [0-9]+/[0-9]+")
+                self.assertEqual(job["saved_frames"], 1)
                 files = client.request("GET", "jobs/" + job_id + "/files")["files"]
                 self.assertEqual(len(files), 1)
                 downloaded = root / "download.png"

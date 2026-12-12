@@ -5,8 +5,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
-VERSION = "0.2.0"
-NODE_VERSION = "0.2.0"
+VERSION = "0.3.1"
+NODE_VERSION = "0.3.1"
 
 
 def build(name, files):

@@ -44,8 +44,7 @@ large production-scene reliability, or real LAN/Tailscale behavior.
 
 ## Required Windows 11 / NVIDIA hardware acceptance
 
-Run these checks on the intended render workstation before calling this a public
-release or declaring all ten project-plan acceptance criteria met:
+Use this checklist to verify the workflow on the intended render workstation:
 
 1. Install the ZIP in the same Blender version on Mac and Windows; confirm the
    English sidebar, preferences and result preview display correctly.
@@ -61,14 +60,14 @@ release or declaring all ten project-plan acceptance criteria met:
 6. Queue two scenes. Confirm one Blender process renders at a time. Cancel the
    active scene, confirm its process tree exits, and confirm the next job starts.
 7. Disconnect/close the Mac after submission; reconnect and retrieve the results.
-   Interrupt an upload; verify no render starts, then submit again.
+   Interrupt a chunked upload and verify that it resumes from confirmed bytes. Check that rendering starts after verification and commit.
 8. Restart the Windows node during an active render and with another task queued.
    Confirm the first reports Failed with a restart reason and the second completes.
 9. Enable Start at login, restart Windows and sign in. Confirm automatic availability
    and that the data-directory lock prevents duplicate render workers.
 10. Exercise realistic scene sizes (including ZIP64 >4 GiB), low disk space, a long
     animation, sleep/wake, firewall timeouts and Tailscale reconnection. Confirm
-    actionable errors and bounded transfer memory. Transfers restart from zero.
+    actionable errors and bounded transfer memory.
 
 Retain the job metadata, Blender logs and exact driver/Blender versions for any
 failure. Do not include bearer tokens in issue reports.
@@ -83,3 +82,11 @@ test on the Mac's private interface verified discover → connect without a secr
 The real Blender 5.3 add-on also discovered the local test node, connected without
 a secret, submitted a scene, rendered a PNG, and downloaded and decoded it.
 Windows LAN multicast across two physical devices requires a separate check.
+
+## 0.3.1 checks
+
+Blender 5.3 on macOS submitted a 64.6 MiB test package to a Windows 11 node using
+Tailscale. The node verified the package and accepted the job. The submitting
+Blender process exited, and the Windows node completed two frames using a
+GeForce RTX 4070 Ti SUPER with OptiX. Both PNGs were reported saved on Windows
+and downloaded and checked on macOS.

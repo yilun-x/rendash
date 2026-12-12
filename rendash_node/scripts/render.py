@@ -68,8 +68,7 @@ def main():
         # Eevee's actual graphics adapter is selected by Blender/OS, not Cycles.
         selected = [{"name": "Blender graphics device (not verified by Rendash)", "type": "GRAPHICS"}]
     event(engine=scene.render.engine, devices=selected, blender_version=bpy.app.version_string)
-    output = job_dir / "output"
-    output.mkdir(exist_ok=True)
+    output = Path(sys.argv[sys.argv.index("--") + 2])
     # Persist the original frame selection in the submission, never rely on a file's
     # current scene changing later. Static output preserves the saved image format.
     frames = [options["frame"]] if options["kind"] == "STILL" else range(
@@ -77,15 +76,23 @@ def main():
     total = len(frames)
     for index, frame in enumerate(frames):
         scene.frame_set(frame)
-        scene.render.filepath = str(output / ("frame_%06d" % frame))
+        stem = "frame_%06d" % frame
+        # Publish each image only after Blender closes a non-empty file. A stopped
+        # write can leave a hidden staging file, never a partial result frame.
+        scene.render.filepath = str(output / (".rendash-writing-" + stem))
         scene.render.use_file_extension = True
-        event(progress=index / total, detail="Rendering frame %s (%s/%s)" % (frame, index + 1, total))
-        result = bpy.ops.render.render(write_still=True)
-        if "FINISHED" not in result:
-            raise RuntimeError(f"Blender stopped at frame {frame}. Open View Log to check the render engine and available GPU memory.")
-        event(progress=(index + 1) / total, detail="Finished frame %s" % frame)
-    if not any(output.iterdir()):
-        raise RuntimeError("Blender did not save an image. Check the scene camera, image output format and free space on the Windows node, then retry.")
+        extension = scene.render.file_extension
+        pending = Path(scene.render.filepath + extension)
+        final = output / (stem + extension)
+        event(progress=index / total, current_frame=frame, detail=f"Rendering frame {frame}")
+        try:
+            result = bpy.ops.render.render(write_still=True)
+            if "FINISHED" not in result or not pending.is_file() or not pending.stat().st_size:
+                raise RuntimeError("Blender did not finish writing the image.")
+            pending.replace(final)
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(f"Frame {frame} failed in {output}. Check the render log, output drive, free space and write access, then submit again. {exc}") from exc
+        event(progress=(index + 1) / total, saved_frames=index + 1, detail=f"Saved {final.name}")
 
 
 try:

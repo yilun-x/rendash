@@ -361,6 +361,32 @@ def launch(config_path):
     ttk.Button(advanced, text="Use detected Blender", command=use_detected_blender).grid(row=5, column=1, sticky="w", pady=4)
     ttk.Label(advanced, text="Click Stop node before changing settings. Changes take effect when you click Start node.",
               wraplength=480).grid(row=6, column=0, columnspan=3, sticky="w", pady=8)
+    folders = tk.Listbox(advanced, height=3, exportselection=False)
+    ttk.Label(advanced, text="Render output folders").grid(row=7, column=0, sticky="w")
+    folders.grid(row=7, column=1, sticky="ew", padx=8)
+    for path in config.output_folders:
+        folders.insert("end", path)
+
+    def edit_folder(add):
+        if ready or checking:
+            status.set("Click Stop node before changing output folders, then click Start node to apply.")
+            return
+        if add:
+            chosen = filedialog.askdirectory(title="Choose a render output folder", mustexist=True)
+            if not chosen:
+                return
+            path = str(Path(chosen).resolve())
+            if path not in folders.get(0, "end"):
+                folders.insert("end", path)
+        elif folders.curselection():
+            folders.delete(folders.curselection()[0])
+        config.output_folders = folders.get(0, "end")
+        status.set("Click Start node to apply output locations, then refresh the Rendash panel in Blender.")
+
+    buttons = ttk.Frame(advanced)
+    buttons.grid(row=7, column=2)
+    ttk.Button(buttons, text="Add folder…", command=lambda: edit_folder(True)).pack()
+    ttk.Button(buttons, text="Remove", command=lambda: edit_folder(False)).pack()
     review_lan_access()
     poll()
     app.mainloop()

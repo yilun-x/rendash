@@ -1,8 +1,8 @@
 # Rendash
 
-Send a Blender scene from your Mac to a Windows workstation and download the rendered images from Blender.
+Send a Blender scene from your Mac to a Windows workstation and save the rendered images directly into a folder on the render PC. Preview or download a result from Blender whenever you need it.
 
-[Download Rendash 0.2.0](https://github.com/yilun-x/rendash/releases/tag/v0.2.0) · [Installation](#quick-start) · [Troubleshooting](#if-something-needs-attention)
+[Download Rendash 0.3.1](https://github.com/yilun-x/rendash/releases/tag/v0.3.1) · [Installation](#quick-start) · [Troubleshooting](#if-something-needs-attention)
 
 ![A coral Suzanne and a metallic ring in a Rendash test scene rendered on a Windows RTX workstation](docs/images/remote-render-demo.jpg)
 
@@ -15,27 +15,48 @@ and Python 3.10 or newer with Tcl/Tk on Windows. Use matching Blender versions.
 Mac-to-Windows rendering was verified with Blender 5.3 and a GeForce RTX 4070 Ti SUPER
 using OptiX.
 
-Get both ZIP files from the [GitHub release](https://github.com/yilun-x/rendash/releases/tag/v0.2.0).
+Install both 0.3.1 packages for the remote output folder controls and automatic retry of interrupted upload chunks. You can also build the ZIP files with `python3 tools/build.py`.
 
-1. **Windows** · Extract `rendash-node-0.2.0.zip` to a permanent folder and open
+1. **Windows** · Extract `rendash-node-0.3.1.zip` to a permanent folder and open
    **Rendash Setup.cmd**. Setup looks for Blender, proposes a Tailscale or LAN address,
    and selects a supported Cycles GPU. For your own private LAN, enable **Trust this
    LAN** and click **Start node**. For Tailscale or token-protected access, leave it
    off, click **Start node**, and then **Copy pairing code** when ready.
 2. **Mac** · In Blender, open **Edit → Preferences → Add-ons → Install from Disk**.
-   Select `rendash-addon-0.2.0.zip`, enable **Rendash**, then open **N → Rendash**
+   Select `rendash-addon-0.3.1.zip`, enable **Rendash**, then open **N → Rendash**
    in the 3D Viewport. With **Trust this LAN** enabled, the sidebar discovers the
    node on the same subnet. A single discovered node connects automatically. If several appear,
    click the one you want. For code-based access, transfer the code via your private
    remote clipboard and click **Pair from Clipboard**. Rendash remembers the node.
 3. **Render** · Save the project, choose **Still Image** or **Animation**, then
    click **Submit Render**. Use the scene's frame range for animation. When Rendash
-   confirms acceptance, the node can finish independently. Select the job and
+   shows **Accepted · You can close Blender**, the Windows node owns the job. You can quit Blender or shut down the submitting Mac, even while the job is queued. Keep the Windows node awake and running. Reopen Blender and reconnect to see progress or saved images. Select the job and
    choose **View Results** to preview or download files.
 
 Only the submitting computer needs the Blender add-on. After setup displays
 **Ready to pair**, the window can be closed. Check **Start Rendash when I sign in**
 on Windows to start it after that user signs in. Keep the extracted folder in place.
+
+## Save on the render PC
+
+1. In **N → Rendash**, find **Save on render PC** above **Submit Render**.
+   The default location is the **Renders** folder inside the node's task storage.
+   To use another drive, open Windows **Rendash Setup**, stop the idle node, then
+   choose **Advanced settings → Render output folders → Add folder…**. Select an
+   existing folder such as `D:\Client Work`, start the node and refresh jobs on the Mac.
+2. Select the location and optionally enter a **Project subfolder**, such as
+   `Film A/Shot 010`. Save your .blend file to remember the choice for this scene.
+   Each submission gets its own folder such as `Film A/Shot 010/Render 001`.
+3. Submit and select the job. The panel shows render progress and the number of
+   images saved on the render PC. A saved frame has finished writing under its
+   final filename. Use **Copy Windows Path** to copy the exact folder. **Preview**,
+   **Download** and **Download All** transfer files only when you ask for them.
+
+Output files from these jobs survive removal of their job history. Keep the
+render folder and its small `.rendash-job` marker together for access from the
+panel. Jobs submitted with older clients keep their original task-local outputs.
+
+Version 0.3.1 adds verified 4 MiB upload chunks when both ends are updated. Keep Blender open during upload. After a temporary disconnect, Rendash automatically retries the current chunk and shows confirmed bytes. Rendering begins after the entire package passes its checksum check. Older nodes accept a single upload and may need the whole file again after a disconnect.
 
 ## If something needs attention
 
@@ -47,6 +68,7 @@ on Windows to start it after that user signs in. Keep the extracted folder in pl
 | LAN search finds no nodes | Enable **Trust this LAN** and start the node. Both devices must be on the same subnet. Your Windows firewall or router may block multicast. Check UDP 9486 on the LAN, or use a pairing code over Tailscale. Direct LAN rendering and Tailscale were verified on the test setup even though multicast discovery did not return a node there. |
 | Pairing code is invalid or rejected | Copy a fresh code from the Windows Setup window. Keep it private because it grants job access. |
 | Windows Blender is older | Select the matching Windows Blender executable under **Advanced settings** while the node is stopped, start it again, then click **Reconnect** or **Test Connection** on the Mac. |
+| Output folder unavailable | Reconnect the drive and check write access on Windows, or choose another location under **Save on render PC** and submit again. |
 | A project check fails | Follow the step in Blender's Rendash panel. For missing textures, use **File → External Data → Find Missing Files** and point Blender at the source folder. |
 | Submission status is unknown | Click **Check Submission** before retrying to avoid creating a duplicate render. |
 | The job failed or a download stopped | Open **View Log** for render errors. For downloads, check the connection, available disk space, and **Connection settings → Download Folder**, then retry. |
@@ -90,7 +112,7 @@ connection fields remain available under **Connection settings** in Blender.
   Nodes without external/simulation dependencies can work; arbitrary add-on nodes
   and custom simulation dependencies cannot be guaranteed.
 - Uses the scene's active scene, engine, resolution and image format; the node
-  redirects output into its job folder. Compositor File Output nodes, multiview
+  writes frames directly to the selected render folder. Compositor File Output nodes, multiview
   and direct movie output are rejected. Animation produces an image sequence.
 - One worker per node, one Blender process at a time. Cancellation terminates the
   process tree, then marks the task Cancelled. Partial frames may be downloaded.

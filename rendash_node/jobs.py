@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -14,7 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import atomic_json
+from .outputs import OutputError, check_directory, locations, reserve, subfolders
 
+CHUNK_BYTES = 4 * 1024 * 1024
 TERMINAL = {"Completed", "Failed", "Cancelled"}
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -108,6 +111,12 @@ class JobStore:
             job.update(values, updated_at=now())
             atomic_json(self.directory(job_id) / "job.json", job)
 
+    @staticmethod
+    def frame_count(job):
+        if job["kind"] == "STILL":
+            return 1
+        return len(range(job["frame_start"], job["frame_end"] + 1, job["frame_step"]))
+
     def create(self, body):
         options = validate_options(body)
         with self.lock:
@@ -115,17 +124,99 @@ class JobStore:
                 raise JobError("Job storage limit reached. Remove old terminal job folders while the node is stopped.", 409)
             job_id = uuid.uuid4().hex
             directory = self.directory(job_id)
+            if "output_location" in body or "output_subfolder" in body:
+                key, relative = body.get("output_location", "default"), body.get("output_subfolder", "")
+                path = reserve(self.config, key, relative, job_id)
+                options.update(output_location=key, output_subfolder=relative, output_path=str(path))
             directory.mkdir()
-            (directory / "output").mkdir()
+            if "output_path" not in options:
+                (directory / "output").mkdir()
             options["gpu_backend"] = self.config.gpu_backend
             atomic_json(directory / "options.json", options)
             self.jobs[job_id] = {
                 "id": job_id, **options, "status": "Preparing", "progress": 0.0,
+                "saved_frames": 0, "total_frames": self.frame_count(options),
                 "detail": "Waiting for project upload", "created_at": now(), "updated_at": now(),
                 "committed": False, "uploaded": False, "error": "", "devices": [],
             }
             self.update(job_id)
             return self.get(job_id)
+
+    @contextmanager
+    def upload_slot(self, job_id):
+        with self.lock:
+            job = self.get(job_id)
+            if job["status"] != "Preparing" or job["committed"]:
+                raise JobError("This job cannot accept an upload.", 409)
+            if job_id in self.uploading or not self.upload_slots.acquire(blocking=False):
+                raise JobError("Upload in progress. Retry shortly.", 503)
+            self.uploading.add(job_id)
+        try:
+            yield job
+        finally:
+            with self.lock:
+                self.uploading.discard(job_id)
+                self.upload_slots.release()
+                if self.jobs[job_id]["status"] == "Cancelled":
+                    (self.directory(job_id) / "chunks.part").unlink(missing_ok=True)
+
+    def receive_chunk(self, job_id, stream, size, offset, total, digest, chunk_digest):
+        if not 0 < total <= self.config.max_upload_bytes:
+            raise JobError("Project exceeds the node upload limit.", 413)
+        if offset < 0 or offset >= total or offset % CHUNK_BYTES or size != min(CHUNK_BYTES, total - offset):
+            raise JobError("Invalid upload chunk range.")
+        if not all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (digest, chunk_digest)):
+            raise JobError("Upload checksums are required.")
+        with self.upload_slot(job_id) as job:
+            directory = self.directory(job_id)
+            part = directory / "chunks.part"
+            if "upload_sha256" not in job:
+                if offset or job["uploaded"]:
+                    raise JobError("Upload must start at the first chunk.", 409)
+                if shutil.disk_usage(directory).free < total + min(total * 2, self.config.max_project_bytes) + 100 * 1024 ** 2:
+                    raise JobError("Free space on the node's Task storage drive, then resubmit.", 507)
+                self.update(job_id, upload_sha256=digest, upload_total=total, upload_offset=0)
+            elif (job["upload_sha256"], job["upload_total"]) != (digest, total):
+                raise JobError("The upload package changed. Submit a new job.", 409)
+            confirmed = job.get("upload_offset", 0)
+            if offset > confirmed:
+                raise JobError("A previous upload chunk is missing.", 409)
+            block = stream.read(size)
+            if len(block) != size or hashlib.sha256(block).hexdigest() != chunk_digest:
+                raise JobError("Incomplete or damaged upload chunk.", 422)
+            if offset == confirmed:
+                with part.open("r+b" if confirmed else "wb") as f:
+                    f.seek(confirmed)
+                    f.write(block)
+                    f.truncate()
+                    f.flush()
+                    os.fsync(f.fileno())
+                confirmed += size
+                self.update(job_id, upload_offset=confirmed, detail="Receiving project")
+            return {"offset": confirmed}
+
+    def finish_chunks(self, job_id):
+        with self.upload_slot(job_id) as job:
+            if job["uploaded"]:
+                return job
+            if not job.get("upload_total") or job["upload_offset"] != job["upload_total"]:
+                raise JobError("Finish uploading all chunks before verification.", 409)
+            directory = self.directory(job_id)
+            part, target = directory / "chunks.part", directory / "project.zip"
+            digest = hashlib.sha256()
+            source = part if part.exists() else target  # Recover a rename interrupted before metadata was saved.
+            with source.open("rb") as f:
+                for block in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != job["upload_sha256"]:
+                raise JobError("Project checksum mismatch. Submit the project again.", 422)
+            with self.lock:
+                if self.jobs[job_id]["status"] == "Cancelled":
+                    raise JobError("Job was cancelled.", 409)
+                if source == part:
+                    os.replace(part, target)
+                self.update(job_id, uploaded=True, detail="Uploaded; waiting for submission")
+                return self.get(job_id)
 
     def receive(self, job_id, stream, size, expected_hash):
         if size <= 0 or size > self.config.max_upload_bytes:
@@ -134,7 +225,7 @@ class JobStore:
             raise JobError("A SHA-256 checksum is required.")
         with self.lock:
             job = self.get(job_id)
-            if job["status"] != "Preparing" or job["committed"] or job_id in self.uploading:
+            if job["status"] != "Preparing" or job["committed"] or job_id in self.uploading or "upload_sha256" in job:
                 raise JobError("This job cannot accept an upload.", 409)
             if not self.upload_slots.acquire(blocking=False):
                 raise JobError("Two uploads are already in progress. Try again shortly.", 503)
@@ -188,6 +279,8 @@ class JobStore:
                     self.update(job_id, cancel_requested=True, detail="Stopping Blender…")
                 else:
                     self.update(job_id, status="Cancelled", detail="Cancelled by user")
+                    if job_id not in self.uploading:
+                        (self.directory(job_id) / "chunks.part").unlink(missing_ok=True)
             self.changed.set()
             return self.get(job_id)
 
@@ -265,19 +358,59 @@ class JobStore:
             raise JobError("Invalid project package: " + str(exc)) from exc
         (directory / "project.zip").unlink(missing_ok=True)
 
+    def output(self, job):
+        if "output_path" not in job:
+            path = self.directory(job["id"]) / "output"
+        else:
+            path = Path(job["output_path"])
+            location = locations(self.config).get(job["output_location"])
+            if not location:
+                raise OutputError("This output location was removed. Add the original folder again in Windows Setup to access these results.")
+            root = Path(location["path"])
+            parent = root.joinpath(*subfolders(job["output_subfolder"]))
+            if path.parent != parent or not re.fullmatch(r"Render [0-9]+", path.name):
+                raise OutputError("The saved output folder no longer matches this job.")
+        try:
+            check_directory(path)
+            if path.resolve(strict=True) != path:
+                raise OutputError("The output folder contains a link or junction. Restore the original folder.")
+            if "output_path" in job:
+                marker = path / ".rendash-job"
+                if marker.is_symlink() or marker.stat().st_size != 32 or marker.read_bytes() != job["id"].encode("ascii"):
+                    raise OutputError("This output folder belongs to a different render. Restore the original folder to access this job.")
+        except OSError as exc:
+            raise OutputError(f"Output folder unavailable: {path}. Reconnect the drive or restore the folder.") from exc
+        return path
+
+    @staticmethod
+    def result_name(job, name):
+        if "output_path" not in job:
+            return not name.startswith(".rendash-writing-")
+        match = re.fullmatch(r"frame_(-?[0-9]+)\.[A-Za-z0-9]{1,10}", name)
+        if not match:
+            return False
+        frame = int(match[1])
+        if match[1] != f"{frame:06d}":
+            return False
+        if job["kind"] == "STILL":
+            return frame == job["frame"]
+        return frame in range(job["frame_start"], job["frame_end"] + 1, job["frame_step"])
+
     def files(self, job_id):
         job = self.get(job_id)
         if job["status"] not in TERMINAL:
             return []
-        output = self.directory(job_id) / "output"
+        output = self.output(job)
         return [{"name": p.name, "size": p.stat().st_size} for p in sorted(output.iterdir())
-                if p.is_file() and not p.is_symlink() and p.resolve().parent == output.resolve()]
+                if self.result_name(job, p.name) and p.is_file() and not p.is_symlink() and p.resolve().parent == output.resolve()]
 
     def file(self, job_id, name):
-        self.get(job_id)
+        job = self.get(job_id)
         if not name or name in {".", ".."} or "/" in name or "\\" in name or ":" in name or "\x00" in name:
             raise JobError("Invalid output filename.", 400)
-        output = self.directory(job_id) / "output"
+        output = self.output(job)
+        if not self.result_name(job, name):
+            raise JobError("Output file not found.", 404)
         path = output / name
         if path.is_symlink() or path.resolve().parent != output.resolve() or not path.is_file():
             raise JobError("Output file not found.", 404)
@@ -338,8 +471,9 @@ class JobStore:
     def render(self, job_id):
         directory = self.directory(job_id)
         script = Path(__file__).parent / "scripts" / "render.py"
-        command = [self.config.blender, "--background", "--factory-startup", "--disable-autoexec",
-                   "--python-exit-code", "20", "--python", str(script), "--", str(directory)]
+        output = self.output(self.get(job_id))
+        command = [self.config.blender, "--background", "--factory-startup", "--disable-autoexec", "--log", "render",
+                   "--python-exit-code", "20", "--python", str(script), "--", str(directory), str(output)]
         with self.lock:
             if self.get(job_id)["status"] == "Cancelled":
                 return
@@ -369,7 +503,7 @@ class JobStore:
                         if line.startswith("RENDASH_EVENT "):
                             try:
                                 event = json.loads(line[len("RENDASH_EVENT "):])
-                                for field in ("progress", "detail", "devices", "engine", "blender_version"):
+                                for field in ("progress", "detail", "devices", "engine", "blender_version", "current_frame", "saved_frames"):
                                     if field in event:
                                         updates[field] = event[field]
                                 if event.get("error"):
@@ -390,18 +524,22 @@ class JobStore:
                 self.terminate(process)
                 process.wait(timeout=10)
                 self.process = None
-        if self.get(job_id).get("cancel_requested"):
+        job = self.get(job_id)
+        total = self.frame_count(job)
+        output = self.output(job)
+        saved = len({p.stem for p in output.iterdir() if re.fullmatch(r"frame_-?[0-9]+\.[A-Za-z0-9]+", p.name)
+                     and self.result_name(job, p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size})
+        self.update(job_id, saved_frames=saved, total_frames=total, progress=saved / total)
+        if job.get("cancel_requested"):
             self.update(job_id, status="Cancelled", detail="Cancelled by user", finished_at=now())
-            return
-        if self.stopping.is_set():
+        elif self.stopping.is_set():
             self.update(job_id, status="Failed", error="Node stopped during rendering. Submit the job again.")
         elif timed_out:
             self.update(job_id, status="Failed", error="Render exceeded the node time limit.")
         elif process.returncode != 0:
             self.update(job_id, status="Failed", error=error or "Blender exited with code %s. See render log." % process.returncode)
+        elif saved != total:
+            self.update(job_id, status="Failed", detail="Output incomplete",
+                        error=f"Found {saved} of {total} expected images in {output}. Check the output drive and free space, then resubmit.")
         else:
-            # files() deliberately hides output until a terminal state.
-            has_output = any((directory / "output").iterdir())
-            self.update(job_id, status="Completed" if has_output else "Failed", progress=1.0 if has_output else 0,
-                        detail="Render complete" if has_output else "No output produced",
-                        error="" if has_output else "Blender produced no output files.", finished_at=now())
+            self.update(job_id, status="Completed", detail="Render complete", finished_at=now())
