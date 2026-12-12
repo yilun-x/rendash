@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+build/
+*.blend1
+*.blend2
+.local/
+dist/
+validation/
+# Private workstation acceptance artifacts and deployment helpers.
+docs/LIVE_TEST_REPORT.md
+docs/EXTERNAL_TEXTURE_TEST.md
+docs/SMOOTH_BY_ANGLE_FIX.md
+tools/windows/deploy_workstation.py
+tools/windows/refresh_node.py

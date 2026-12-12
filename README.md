@@ -4,7 +4,7 @@ Send a Blender scene from your Mac to a Windows workstation and download the ren
 
 [Download Rendash 0.2.0](https://github.com/yilun-x/rendash/releases/tag/v0.2.0) · [Installation](#quick-start) · [Troubleshooting](#if-something-needs-attention)
 
-![A coral Suzanne and a metallic ring in a Rendash test scene rendered on a Windows RTX workstation](docs/images/remote-render-demo.png)
+![A coral Suzanne and a metallic ring in a Rendash test scene rendered on a Windows RTX workstation](docs/images/remote-render-demo.jpg)
 
 *Example scene submitted from macOS and rendered on a Windows RTX GPU.*
 

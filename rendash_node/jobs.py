@@ -1,0 +1,407 @@
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import tempfile
+import time
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import atomic_json
+
+TERMINAL = {"Completed", "Failed", "Cancelled"}
+JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class JobError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def validate_options(body):
+    if not isinstance(body, dict):
+        raise JobError("Expected a JSON object.")
+    name = body.get("name", "Untitled")
+    if not isinstance(name, str) or not name.strip() or len(name) > 120:
+        raise JobError("Name must contain 1-120 characters.")
+    kind = body.get("kind", "STILL")
+    device = body.get("device", "PROJECT")
+    if kind not in ("STILL", "ANIMATION") or device not in ("PROJECT", "GPU", "CPU"):
+        raise JobError("Invalid render kind or device.")
+    values = {"name": name.strip(), "kind": kind, "device": device}
+    for key, default in (("frame", 1), ("frame_start", 1), ("frame_end", 250), ("frame_step", 1)):
+        value = body.get(key, default)
+        if type(value) is not int or not (-1048574 <= value <= 1048574):
+            raise JobError("Invalid " + key)
+        values[key] = value
+    if values["frame_step"] < 1 or values["frame_end"] < values["frame_start"]:
+        raise JobError("Invalid animation frame range.")
+    if (values["frame_end"] - values["frame_start"]) // values["frame_step"] + 1 > 100000:
+        raise JobError("Animation is limited to 100,000 frames per job.")
+    return values
+
+
+class JobStore:
+    def __init__(self, config):
+        self.config = config
+        self.root = Path(config.data_dir).resolve() / "jobs"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.changed = threading.Event()
+        self.stopping = threading.Event()
+        self.upload_slots = threading.BoundedSemaphore(2)
+        self.jobs = {}
+        self.uploading = set()
+        self.process = None
+        self.worker = None
+        for directory in sorted(self.root.iterdir()):
+            if not directory.is_dir() or not JOB_ID.fullmatch(directory.name):
+                continue
+            try:
+                job = json.loads((directory / "job.json").read_text(encoding="utf-8"))
+                if job["id"] != directory.name:
+                    continue
+                self.jobs[job["id"]] = job
+                # Interrupted renders are failed explicitly. Queued jobs resume;
+                # uploaded but uncommitted jobs can be committed again by ID.
+                if job["status"] in {"Rendering", "Preparing"} and job.get("committed"):
+                    self.update(job["id"], status="Failed", error="Node restarted during rendering. Submit this job again.")
+                (directory / "upload.part").unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError):
+                continue
+
+    def directory(self, job_id):
+        if not JOB_ID.fullmatch(job_id):
+            raise JobError("Job not found.", 404)
+        directory = self.root / job_id
+        if directory.is_symlink() or directory.resolve().parent != self.root:
+            raise JobError("Invalid job directory.", 403)
+        return directory
+
+    def get(self, job_id):
+        with self.lock:
+            if job_id not in self.jobs:
+                raise JobError("Job not found.", 404)
+            return dict(self.jobs[job_id])
+
+    def list(self):
+        with self.lock:
+            return [dict(j) for j in sorted(self.jobs.values(), key=lambda j: j["created_at"], reverse=True)]
+
+    def update(self, job_id, **values):
+        with self.lock:
+            job = self.jobs[job_id]
+            # A late subprocess event must never undo cancellation.
+            if job["status"] == "Cancelled" and values.get("status", "Cancelled") != "Cancelled":
+                return
+            job.update(values, updated_at=now())
+            atomic_json(self.directory(job_id) / "job.json", job)
+
+    def create(self, body):
+        options = validate_options(body)
+        with self.lock:
+            if len(self.jobs) >= self.config.max_jobs:
+                raise JobError("Job storage limit reached. Remove old terminal job folders while the node is stopped.", 409)
+            job_id = uuid.uuid4().hex
+            directory = self.directory(job_id)
+            directory.mkdir()
+            (directory / "output").mkdir()
+            options["gpu_backend"] = self.config.gpu_backend
+            atomic_json(directory / "options.json", options)
+            self.jobs[job_id] = {
+                "id": job_id, **options, "status": "Preparing", "progress": 0.0,
+                "detail": "Waiting for project upload", "created_at": now(), "updated_at": now(),
+                "committed": False, "uploaded": False, "error": "", "devices": [],
+            }
+            self.update(job_id)
+            return self.get(job_id)
+
+    def receive(self, job_id, stream, size, expected_hash):
+        if size <= 0 or size > self.config.max_upload_bytes:
+            raise JobError("Upload exceeds the configured size limit.", 413)
+        if not re.fullmatch(r"[a-f0-9]{64}", expected_hash):
+            raise JobError("A SHA-256 checksum is required.")
+        with self.lock:
+            job = self.get(job_id)
+            if job["status"] != "Preparing" or job["committed"] or job_id in self.uploading:
+                raise JobError("This job cannot accept an upload.", 409)
+            if not self.upload_slots.acquire(blocking=False):
+                raise JobError("Two uploads are already in progress. Try again shortly.", 503)
+            self.uploading.add(job_id)
+        directory = self.directory(job_id)
+        part = directory / "upload.part"
+        try:
+            if shutil.disk_usage(directory).free < size + min(size * 2, self.config.max_project_bytes) + 100 * 1024 ** 2:
+                raise JobError("The render node is low on disk space. Free space in its Task storage drive and submit again.", 507)
+            digest = hashlib.sha256()
+            with part.open("wb") as f:
+                left = size
+                while left:
+                    block = stream.read(min(left, 1024 * 1024))
+                    if not block:
+                        raise JobError("Upload disconnected before completion.")
+                    f.write(block)
+                    digest.update(block)
+                    left -= len(block)
+                f.flush()
+                os.fsync(f.fileno())
+            if digest.hexdigest() != expected_hash:
+                raise JobError("Upload checksum mismatch. Upload the project again.")
+            with self.lock:
+                if self.get(job_id)["status"] == "Cancelled":
+                    raise JobError("Job was cancelled.", 409)
+                os.replace(part, directory / "project.zip")
+                self.update(job_id, uploaded=True, detail="Uploaded; waiting for submission")
+        finally:
+            part.unlink(missing_ok=True)
+            with self.lock:
+                self.uploading.discard(job_id)
+                self.upload_slots.release()
+
+    def commit(self, job_id):
+        with self.lock:
+            job = self.get(job_id)
+            if job["committed"]:
+                return job  # Safe retry after a lost HTTP response.
+            if job["status"] != "Preparing" or not job["uploaded"] or job_id in self.uploading:
+                raise JobError("Finish uploading before submitting this job.", 409)
+            self.update(job_id, committed=True, status="Queued", detail="Waiting for render slot")
+            self.changed.set()
+            return self.get(job_id)
+
+    def cancel(self, job_id):
+        with self.lock:
+            job = self.get(job_id)
+            if job["status"] not in TERMINAL:
+                if job["status"] == "Rendering":
+                    self.update(job_id, cancel_requested=True, detail="Stopping Blender…")
+                else:
+                    self.update(job_id, status="Cancelled", detail="Cancelled by user")
+            self.changed.set()
+            return self.get(job_id)
+
+    def unpack(self, job_id):
+        directory = self.directory(job_id)
+        try:
+            with zipfile.ZipFile(directory / "project.zip") as archive:
+                infos = archive.infolist()
+                if len(infos) > 100002 or len({i.filename for i in infos}) != len(infos):
+                    raise JobError("Package must contain only project.blend, manifest.json and unique declared assets.")
+                if any(i.flag_bits & 1 or (i.external_attr >> 16) & 0o170000 not in {0, 0o100000} for i in infos):
+                    raise JobError("Encrypted packages, directories and symbolic links are not supported.")
+                total = sum(i.file_size for i in infos)
+                if total > self.config.max_project_bytes:
+                    raise JobError("Unpacked project exceeds the configured size limit.")
+                if archive.getinfo("manifest.json").file_size > 32 * 1024 ** 2:
+                    raise JobError("Package manifest is too large.")
+                manifest = json.loads(archive.read("manifest.json"))
+                if not isinstance(manifest, dict) or manifest.get("schema") not in {1, 2}:
+                    raise JobError("Unsupported package format.")
+                assets = manifest.get("assets", []) if manifest["schema"] == 2 else []
+                if not isinstance(assets, list) or len(assets) > 100000:
+                    raise JobError("Invalid resource manifest.")
+                declared = {}
+                for asset in assets:
+                    if not isinstance(asset, dict):
+                        raise JobError("Invalid resource entry.")
+                    name, size, digest = asset.get("path"), asset.get("size"), asset.get("sha256")
+                    if (not isinstance(name, str) or not re.fullmatch(r"assets/image[0-9]{6}/(?:frame[0-9]+|movie)\.[a-z0-9]{1,10}", name)
+                            or name in declared or type(size) is not int or size < 0
+                            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                        raise JobError("Invalid resource path, size or checksum.")
+                    if archive.getinfo(name).file_size != size:
+                        raise JobError("Resource size does not match manifest: " + name)
+                    declared[name] = asset
+                if {i.filename for i in infos} != {"project.blend", "manifest.json", *declared}:
+                    raise JobError("Package must contain only project.blend, manifest.json and declared assets.")
+                if archive.getinfo("project.blend").file_size < 12:
+                    raise JobError("Project file is empty or corrupt.")
+                if shutil.disk_usage(directory).free < total + 100 * 1024 ** 2:
+                    raise JobError("Not enough space to unpack the project and resources.")
+                # Validate all members before publishing any files to the job.
+                with tempfile.TemporaryDirectory(prefix=".extract-", dir=directory) as staging:
+                    staging = Path(staging)
+                    count = 0
+                    for info in infos:
+                        if info.filename == "manifest.json":
+                            continue
+                        target = staging / info.filename
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        digest, member_size = hashlib.sha256(), 0
+                        with archive.open(info) as source, target.open("wb") as dest:
+                            while True:
+                                block = source.read(1024 * 1024)
+                                if not block:
+                                    break
+                                count += len(block)
+                                member_size += len(block)
+                                if count > self.config.max_project_bytes:
+                                    raise JobError("Project exceeded the unpacking limit.")
+                                digest.update(block)
+                                dest.write(block)
+                        if member_size != info.file_size:
+                            raise JobError("Incomplete package member: " + info.filename)
+                        if info.filename in declared and digest.hexdigest() != declared[info.filename]["sha256"]:
+                            raise JobError("Resource checksum mismatch: " + info.filename)
+                    with (staging / "project.blend").open("rb") as project:
+                        if project.read(7) != b"BLENDER":
+                            raise JobError("Invalid Blender project header.")
+                    if (staging / "assets").exists():
+                        os.replace(staging / "assets", directory / "assets")
+                    os.replace(staging / "project.blend", directory / "project.blend")
+                    atomic_json(directory / "resources.json", {"schema": manifest["schema"], "assets": assets})
+        except (zipfile.BadZipFile, ValueError, KeyError, RuntimeError, TypeError) as exc:
+            raise JobError("Invalid project package: " + str(exc)) from exc
+        (directory / "project.zip").unlink(missing_ok=True)
+
+    def files(self, job_id):
+        job = self.get(job_id)
+        if job["status"] not in TERMINAL:
+            return []
+        output = self.directory(job_id) / "output"
+        return [{"name": p.name, "size": p.stat().st_size} for p in sorted(output.iterdir())
+                if p.is_file() and not p.is_symlink() and p.resolve().parent == output.resolve()]
+
+    def file(self, job_id, name):
+        self.get(job_id)
+        if not name or name in {".", ".."} or "/" in name or "\\" in name or ":" in name or "\x00" in name:
+            raise JobError("Invalid output filename.", 400)
+        output = self.directory(job_id) / "output"
+        path = output / name
+        if path.is_symlink() or path.resolve().parent != output.resolve() or not path.is_file():
+            raise JobError("Output file not found.", 404)
+        if self.get(job_id)["status"] not in TERMINAL:
+            raise JobError("Output is still being written.", 409)
+        return path
+
+    def logs(self, job_id):
+        self.get(job_id)
+        path = self.directory(job_id) / "render.log"
+        if not path.exists():
+            return "No render log yet."
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 256 * 1024))
+            return f.read().decode("utf-8", "replace")
+
+    def start(self):
+        self.worker = threading.Thread(target=self.run, name="rendash-render-queue", daemon=True)
+        self.worker.start()
+
+    def stop(self):
+        self.stopping.set()
+        self.changed.set()
+        if self.worker:
+            self.worker.join(timeout=15)
+
+    @staticmethod
+    def terminate(process):
+        if process.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def run(self):
+        while not self.stopping.is_set():
+            with self.lock:
+                queued = sorted((j for j in self.jobs.values() if j["status"] == "Queued"), key=lambda j: j["created_at"])
+                job_id = queued[0]["id"] if queued else None
+                if job_id:
+                    self.update(job_id, status="Preparing", detail="Validating project package")
+            if job_id:
+                try:
+                    self.unpack(job_id)
+                    if self.get(job_id)["status"] != "Cancelled":
+                        self.render(job_id)
+                except Exception as exc:
+                    self.update(job_id, status="Failed", error=str(exc), detail="Render failed")
+            else:
+                self.changed.wait(1)
+                self.changed.clear()
+
+    def render(self, job_id):
+        directory = self.directory(job_id)
+        script = Path(__file__).parent / "scripts" / "render.py"
+        command = [self.config.blender, "--background", "--factory-startup", "--disable-autoexec",
+                   "--python-exit-code", "20", "--python", str(script), "--", str(directory)]
+        with self.lock:
+            if self.get(job_id)["status"] == "Cancelled":
+                return
+            self.update(job_id, status="Rendering", detail="Starting Blender", started_at=now())
+        # Keep stdout out of a PIPE: a full pipe can deadlock cancellation/long renders.
+        with (directory / "render.log").open("wb") as log:
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                       cwd=directory, start_new_session=os.name != "nt",
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.process = process
+            started = time.monotonic()
+            offset = 0
+            pending = ""
+            error = ""
+            timed_out = False
+            try:
+                while True:
+                    with (directory / "render.log").open("rb") as reader:
+                        reader.seek(offset)
+                        chunk = reader.read(1024 * 1024)
+                        offset += len(chunk)
+                    pending += chunk.decode("utf-8", "replace")
+                    lines = pending.split("\n")
+                    pending = lines.pop()[-65536:]
+                    updates = {}
+                    for line in lines:
+                        if line.startswith("RENDASH_EVENT "):
+                            try:
+                                event = json.loads(line[len("RENDASH_EVENT "):])
+                                for field in ("progress", "detail", "devices", "engine", "blender_version"):
+                                    if field in event:
+                                        updates[field] = event[field]
+                                if event.get("error"):
+                                    error = event["error"]
+                            except (ValueError, TypeError):
+                                pass
+                        elif "Sample " in line or "Rendering " in line:
+                            updates["detail"] = line[-200:].strip()
+                    if updates:
+                        self.update(job_id, **updates)
+                    if process.poll() is not None and not chunk:
+                        break
+                    timed_out = time.monotonic() - started > self.config.render_timeout
+                    if self.stopping.is_set() or self.get(job_id).get("cancel_requested") or timed_out:
+                        self.terminate(process)
+                    time.sleep(0.2)
+            finally:
+                self.terminate(process)
+                process.wait(timeout=10)
+                self.process = None
+        if self.get(job_id).get("cancel_requested"):
+            self.update(job_id, status="Cancelled", detail="Cancelled by user", finished_at=now())
+            return
+        if self.stopping.is_set():
+            self.update(job_id, status="Failed", error="Node stopped during rendering. Submit the job again.")
+        elif timed_out:
+            self.update(job_id, status="Failed", error="Render exceeded the node time limit.")
+        elif process.returncode != 0:
+            self.update(job_id, status="Failed", error=error or "Blender exited with code %s. See render log." % process.returncode)
+        else:
+            # files() deliberately hides output until a terminal state.
+            has_output = any((directory / "output").iterdir())
+            self.update(job_id, status="Completed" if has_output else "Failed", progress=1.0 if has_output else 0,
+                        detail="Render complete" if has_output else "No output produced",
+                        error="" if has_output else "Blender produced no output files.", finished_at=now())
