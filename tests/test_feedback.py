@@ -124,10 +124,10 @@ class ConfirmationTests(unittest.TestCase):
         self.assertIn("Refresh Jobs", str(result))
         self.assertFalse(any(c.args[1].endswith("/cancel") for c in client.request.call_args_list))
 
-    def test_upload_failure_cleans_up_uncommitted_job(self):
+    def test_upload_failure_never_cancels_uncommitted_job(self):
         client, result = self.run_workflow(committed=False, upload_fails=True)
         self.assertIsInstance(result, workflow.ClientError)
-        client.request.assert_any_call("POST", "jobs/" + "a" * 32 + "/cancel", {})
+        self.assertFalse(any(c.args[1].endswith("/cancel") for c in client.request.call_args_list))
 
 
 if __name__ == "__main__":

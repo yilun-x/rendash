@@ -12,6 +12,7 @@ from tempfile import TemporaryFile
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
+from .scripts.integrity import digest
 from .discovery import LAN_PROOF
 from .jobs import CHUNK_BYTES, JobError, TERMINAL
 from .outputs import OutputError, locations, output_parent
@@ -94,21 +95,42 @@ class Handler(BaseHTTPRequestHandler):
         size = self.length(16384)
         raw = self.rfile.read(size)
         if len(raw) != size:
-            raise JobError("Incomplete request body.")
+            raise JobError("Incomplete request body. Reconnect to continue.", 408)
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError) as exc:
             raise JobError("Invalid JSON request.") from exc
 
-    def stream(self, file, size, content_type="application/octet-stream"):
-        self.send_response(200)
+    def stream(self, file, size, content_type="application/octet-stream", etag=None):
+        span = self.headers.get("Range") if etag else None
+        total = size
+        if span and self.headers.get("If-Range",etag) == etag:
+            match = re.fullmatch(r"bytes=([0-9]{1,20})-([0-9]{0,20})", span)
+            start = int(match[1]) if match else total
+            end = min(int(match[2]), total-1) if match and match[2] else total-1
+            if not 0 <= start <= end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length","0")
+                self.end_headers()
+                return
+            file.seek(start)
+            size = end-start+1
+            self.send_response(206)
+            self.send_header("Content-Range",f"bytes {start}-{end}/{total}")
+        else:
+            self.send_response(200)
+        if etag:
+            self.send_header("ETag",etag)
+            self.send_header("Accept-Ranges","bytes")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        while True:
-            block = file.read(1024 * 1024)
+        while size:
+            block = file.read(min(size, 1024 * 1024))
+            size -= len(block)
             if not block:
                 break
             self.wfile.write(block)
@@ -133,9 +155,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({"name": "Rendash", "version": __version__, "api_version": 1, "package_schemas": [1, 2],
                                    "status": "Busy" if any(j["status"] not in TERMINAL and j["committed"] for j in jobs) else "Online",
                                    "max_upload_bytes": self.server.config.max_upload_bytes, "upload_chunk_bytes": CHUNK_BYTES,
+                                   "node_id": store.node_id,
+                                   "capabilities": ["request_id","snapshots","frame_recovery","range_download"],
+                                   "cache_limit": store.config.max_cache_bytes,
                                    "lan_access": bool(self.server.lan_network),
                                    "output_locations": list(locations(store.config).values()),
                                    "gpu_backend": self.server.config.gpu_backend, **self.server.info})
+            if len(parts)==4 and parts[:2]==["v1","requests"] and parts[3]=="cancel" and method=="POST":
+                self.body()
+                return self.reply(store.cancel_request(parts[2]))
+            if parts == ["v1","snapshots"] and method == "GET":
+                return self.reply({"snapshots":store.cache()})
+            if len(parts)==4 and parts[:2]==["v1","snapshots"] and parts[3]=="remove" and method=="POST":
+                self.body()
+                return self.reply(store.evict(parts[2]))
             if parts == ["v1", "outputs", "check"] and method == "POST":
                 body = self.body()
                 if not isinstance(body, dict):
@@ -171,6 +204,9 @@ class Handler(BaseHTTPRequestHandler):
                     if action in {"commit", "cancel"} and method == "POST":
                         self.body()
                         return self.reply(getattr(store, action)(job_id))
+                    if action in {"verify-frames","repair"} and method == "POST":
+                        self.body()
+                        return self.reply(store.repair(job_id, action=="repair"))
                     if action == "logs" and method == "GET":
                         return self.reply({"text": store.logs(job_id)})
                     if action == "files" and method == "GET":
@@ -188,8 +224,9 @@ class Handler(BaseHTTPRequestHandler):
                             return self.stream(temp, size, "application/zip")
                 if len(parts) == 5 and parts[3] == "files" and method == "GET":
                     path = store.file(job_id, parts[4])
+                    etag = '"' + digest(path) + '"'
                     with path.open("rb") as f:
-                        return self.stream(f, path.stat().st_size, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+                        return self.stream(f, path.stat().st_size, mimetypes.guess_type(path.name)[0] or "application/octet-stream", etag)
             raise JobError("API route not found.", 404)
         except OutputError as exc:
             self.reply({"error": str(exc)}, 409)
@@ -197,6 +234,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply({"error": str(exc)}, exc.status)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
+        except OSError as exc:
+            if exc.errno == 28:
+                self.reply({"error":"Storage full. Free space on the node and retry."},507)
+            else:
+                self.reply({"error":"Check the storage drive and write permissions on the node, then retry."},409)
+        except ValueError as exc:
+            self.reply({"error":str(exc)},409)
         except Exception:
             LOG.exception("Request failed")
             self.reply({"error": "Node error. Check the node's server.log."}, 500)

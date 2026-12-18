@@ -21,18 +21,19 @@ def duration_text(seconds):
 
 
 class TransferFeedback:
-    def __init__(self, stage, title, total, callback, clock=time.monotonic):
+    def __init__(self, stage, title, total, callback, clock=time.monotonic, initial=0):
         self.stage, self.title, self.total = stage, title, total
         self.callback, self.clock = callback, clock
         self.started = self.last = clock()
-        self.update(0, force=True)
+        self.initial = initial
+        self.update(initial, force=True)
 
     def update(self, done, force=False):
         now = self.clock()
         if not force and done < self.total and now - self.last < 0.2:
             return
         elapsed = max(0, now - self.started)
-        rate = done / elapsed if elapsed >= 0.5 else 0
+        rate = (done - self.initial) / elapsed if elapsed >= 0.5 else 0
         self.callback({"stage": self.stage, "title": self.title,
                        "fraction": min(1, done / self.total) if self.total else 0,
                        "bytes_done": done, "bytes_total": self.total, "rate": rate,

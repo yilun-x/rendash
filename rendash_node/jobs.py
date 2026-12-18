@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import atomic_json
+from .recovery import JobError, Recovery
+from .scripts.integrity import digest, exclusive, frames, inspect
 from .outputs import OutputError, check_directory, locations, reserve, subfolders
 
 CHUNK_BYTES = 4 * 1024 * 1024
@@ -24,12 +26,6 @@ JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-class JobError(Exception):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status = status
 
 
 def validate_options(body):
@@ -55,7 +51,7 @@ def validate_options(body):
     return values
 
 
-class JobStore:
+class JobStore(Recovery):
     def __init__(self, config):
         self.config = config
         self.root = Path(config.data_dir).resolve() / "jobs"
@@ -68,24 +64,33 @@ class JobStore:
         self.uploading = set()
         self.process = None
         self.worker = None
+        self.checking = set()
+        self.by_content = {}
+        self.cancel_file = self.root.parent / "cancelled-requests.json"
+        self.cancelled_requests = (json.loads(self.cancel_file.read_text()) if self.cancel_file.exists() else {})
+        identity = self.root.parent / "node-id.json"
+        if not identity.exists():
+            atomic_json(identity, {"id": uuid.uuid4().hex})
+        self.node_id = json.loads(identity.read_text())["id"]
         for directory in sorted(self.root.iterdir()):
-            if not directory.is_dir() or not JOB_ID.fullmatch(directory.name):
+            if directory.is_symlink() or directory.resolve().parent != self.root or not directory.is_dir() or not JOB_ID.fullmatch(directory.name):
                 continue
             try:
                 job = json.loads((directory / "job.json").read_text(encoding="utf-8"))
                 if job["id"] != directory.name:
                     continue
                 self.jobs[job["id"]] = job
-                # Interrupted renders are failed explicitly. Queued jobs resume;
-                # uploaded but uncommitted jobs can be committed again by ID.
-                if job["status"] in {"Rendering", "Preparing"} and job.get("committed"):
-                    self.update(job["id"], status="Failed", error="Node restarted during rendering. Submit this job again.")
-                (directory / "upload.part").unlink(missing_ok=True)
+                if job.get("snapshot_id") and job.get("snapshot_owner")==job["id"]:
+                    self.by_content.setdefault(job["content_sha256"],set()).add(job["id"])
+                try:
+                    self.restore(job, directory)
+                except (OSError, ValueError, KeyError) as exc:
+                    self.update(job["id"], status="Failed", error=str(exc), detail="Recovery needs attention")
             except (OSError, ValueError, KeyError):
                 continue
 
     def directory(self, job_id):
-        if not JOB_ID.fullmatch(job_id):
+        if not isinstance(job_id,str) or not JOB_ID.fullmatch(job_id):
             raise JobError("Job not found.", 404)
         directory = self.root / job_id
         if directory.is_symlink() or directory.resolve().parent != self.root:
@@ -108,8 +113,9 @@ class JobStore:
             # A late subprocess event must never undo cancellation.
             if job["status"] == "Cancelled" and values.get("status", "Cancelled") != "Cancelled":
                 return
-            job.update(values, updated_at=now())
-            atomic_json(self.directory(job_id) / "job.json", job)
+            updated = {**job, **values, "updated_at": now()}
+            atomic_json(self.directory(job_id) / "job.json", updated)
+            job.update(updated)
 
     @staticmethod
     def frame_count(job):
@@ -120,8 +126,38 @@ class JobStore:
     def create(self, body):
         options = validate_options(body)
         with self.lock:
+            self.require_running()
+            if "request_id" in body:
+                rid = body["request_id"]
+                if not isinstance(rid,str) or not JOB_ID.fullmatch(rid):
+                    raise JobError("Invalid request ID.")
+                if rid in self.cancelled_requests:
+                    raise JobError("This request was cancelled.",409)
+                signature = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                for existing in self.jobs.values():
+                    if existing.get("request_id") == rid:
+                        if existing["request_hash"] != signature:
+                            raise JobError("Request ID already used with different settings.",409)
+                        return dict(existing)
+                options.update(request_id=rid, request_hash=signature)
+            if "package_sha256" in body or "package_size" in body:
+                size, checksum = body.get("package_size"), body.get("package_sha256")
+                if (type(size) != int or not 0 < size <= self.config.max_upload_bytes or
+                        not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}",checksum)):
+                    raise JobError("Invalid package size or digest.")
+                options.update(package_sha256=checksum, package_size=size)
+            if "snapshot_id" in body:
+                if "package_sha256" in options:
+                    raise JobError("Choose an existing snapshot or a new upload.")
+                source = self.snapshot(body["snapshot_id"])
+                if not (self.directory(source["id"]) / "project.blend").is_file():
+                    raise JobError("Snapshot missing. Use Submit Render to upload again.",409)
+                options.update(snapshot_id=source["snapshot_id"], snapshot_owner=source["id"],
+                               content_sha256=source["content_sha256"])
             if len(self.jobs) >= self.config.max_jobs:
-                raise JobError("Job storage limit reached. Remove old terminal job folders while the node is stopped.", 409)
+                raise JobError("Job storage limit reached. Back up completed jobs before cleanup. Keep all snapshot owners and task-local outputs.", 409)
+            if shutil.disk_usage(self.root).free < 1024**2:
+                raise JobError("Free space in the node task folder and retry.",507)
             job_id = uuid.uuid4().hex
             directory = self.directory(job_id)
             if "output_location" in body or "output_subfolder" in body:
@@ -131,22 +167,28 @@ class JobStore:
             directory.mkdir()
             if "output_path" not in options:
                 (directory / "output").mkdir()
+            options["id"] = job_id
             options["gpu_backend"] = self.config.gpu_backend
             atomic_json(directory / "options.json", options)
             self.jobs[job_id] = {
                 "id": job_id, **options, "status": "Preparing", "progress": 0.0,
                 "saved_frames": 0, "total_frames": self.frame_count(options),
                 "detail": "Waiting for project upload", "created_at": now(), "updated_at": now(),
-                "committed": False, "uploaded": False, "error": "", "devices": [],
+                "committed": False, "uploaded": "snapshot_id" in options, "recovery_version": 1, "error": "", "devices": [],
             }
-            self.update(job_id)
+            try:
+                self.update(job_id, detail="Project verified · No upload needed" if "snapshot_id" in options else "Waiting for project upload")
+            except OSError:
+                del self.jobs[job_id]
+                raise
             return self.get(job_id)
 
     @contextmanager
     def upload_slot(self, job_id):
         with self.lock:
+            self.require_running()
             job = self.get(job_id)
-            if job["status"] != "Preparing" or job["committed"]:
+            if job["status"] != "Preparing" or job["committed"] or job.get("snapshot_id"):
                 raise JobError("This job cannot accept an upload.", 409)
             if job_id in self.uploading or not self.upload_slots.acquire(blocking=False):
                 raise JobError("Upload in progress. Retry shortly.", 503)
@@ -170,11 +212,13 @@ class JobStore:
         with self.upload_slot(job_id) as job:
             directory = self.directory(job_id)
             part = directory / "chunks.part"
+            if job.get("package_sha256",digest) != digest or job.get("package_size",total) != total:
+                raise JobError("Different package. Cancel and submit the correct version.",409)
             if "upload_sha256" not in job:
                 if offset or job["uploaded"]:
                     raise JobError("Upload must start at the first chunk.", 409)
                 if shutil.disk_usage(directory).free < total + min(total * 2, self.config.max_project_bytes) + 100 * 1024 ** 2:
-                    raise JobError("Free space on the node's Task storage drive, then resubmit.", 507)
+                    raise JobError("Free space on the node's Task storage drive and click Retry now.", 507)
                 self.update(job_id, upload_sha256=digest, upload_total=total, upload_offset=0)
             elif (job["upload_sha256"], job["upload_total"]) != (digest, total):
                 raise JobError("The upload package changed. Submit a new job.", 409)
@@ -182,9 +226,13 @@ class JobStore:
             if offset > confirmed:
                 raise JobError("A previous upload chunk is missing.", 409)
             block = stream.read(size)
-            if len(block) != size or hashlib.sha256(block).hexdigest() != chunk_digest:
-                raise JobError("Incomplete or damaged upload chunk.", 422)
+            if len(block) != size:
+                raise JobError("Incomplete upload chunk. Reconnect to continue.",408)
+            if hashlib.sha256(block).hexdigest() != chunk_digest:
+                raise JobError("Damaged upload chunk. Check the local package and retry.",422)
             if offset == confirmed:
+                if part.is_symlink() or (confirmed and (not part.exists() or part.stat().st_size < confirmed)):
+                    raise JobError("Missing upload bytes. Cancel and submit again.",409)
                 with part.open("r+b" if confirmed else "wb") as f:
                     f.seek(confirmed)
                     f.write(block)
@@ -224,7 +272,10 @@ class JobStore:
         if not re.fullmatch(r"[a-f0-9]{64}", expected_hash):
             raise JobError("A SHA-256 checksum is required.")
         with self.lock:
+            self.require_running()
             job = self.get(job_id)
+            if job.get("package_sha256",expected_hash) != expected_hash or job.get("package_size",size) != size or job["uploaded"]:
+                raise JobError("Unexpected package. Check the original job.",409)
             if job["status"] != "Preparing" or job["committed"] or job_id in self.uploading or "upload_sha256" in job:
                 raise JobError("This job cannot accept an upload.", 409)
             if not self.upload_slots.acquire(blocking=False):
@@ -253,7 +304,8 @@ class JobStore:
                 if self.get(job_id)["status"] == "Cancelled":
                     raise JobError("Job was cancelled.", 409)
                 os.replace(part, directory / "project.zip")
-                self.update(job_id, uploaded=True, detail="Uploaded; waiting for submission")
+                self.update(job_id, uploaded=True, upload_sha256=expected_hash, upload_total=size, upload_offset=size,
+                            detail="Uploaded; waiting for submission")
         finally:
             part.unlink(missing_ok=True)
             with self.lock:
@@ -265,27 +317,56 @@ class JobStore:
             job = self.get(job_id)
             if job["committed"]:
                 return job  # Safe retry after a lost HTTP response.
+            self.require_running()
             if job["status"] != "Preparing" or not job["uploaded"] or job_id in self.uploading:
                 raise JobError("Finish uploading before submitting this job.", 409)
             self.update(job_id, committed=True, status="Queued", detail="Waiting for render slot")
             self.changed.set()
             return self.get(job_id)
 
+    def cancel_request(self, rid):
+        # A late create may arrive after the user already cancelled offline.
+        if not JOB_ID.fullmatch(rid):
+            raise JobError("Invalid request ID.")
+        with self.lock:
+            for j in self.jobs.values():
+                if j.get("request_id")==rid:
+                    return self.cancel(j["id"])
+            if rid not in self.cancelled_requests:
+                if len(self.cancelled_requests)>=100000:
+                    raise JobError("Cancellation storage full. Contact the node owner.",507)
+                atomic_json(self.cancel_file,{**self.cancelled_requests,rid:now()})
+                self.cancelled_requests[rid]=now()
+            return {"status":"Cancelled"}
+
     def cancel(self, job_id):
         with self.lock:
             job = self.get(job_id)
-            if job["status"] not in TERMINAL:
+            if job["status"] not in TERMINAL or (not job["committed"] and job["status"]=="Failed"):
                 if job["status"] == "Rendering":
                     self.update(job_id, cancel_requested=True, detail="Stopping Blender…")
                 else:
                     self.update(job_id, status="Cancelled", detail="Cancelled by user")
                     if job_id not in self.uploading:
                         (self.directory(job_id) / "chunks.part").unlink(missing_ok=True)
+                        if not job["committed"]:
+                            (self.directory(job_id) / "project.zip").unlink(missing_ok=True)
             self.changed.set()
             return self.get(job_id)
 
     def unpack(self, job_id):
         directory = self.directory(job_id)
+        job = self.get(job_id)
+        if job.get("snapshot_id"):
+            verified = self.project(job)
+            if job.get("snapshot_owner")==job_id:
+                (directory / "project.zip").unlink(missing_ok=True)
+            return verified
+        archive_path = directory / "project.zip"
+        if archive_path.is_symlink() or not archive_path.is_file():
+            raise JobError("Missing project. Use Submit Render to upload again.")
+        if job.get("upload_sha256") and self.file_hash(archive_path) != job["upload_sha256"]:
+            raise JobError("Project checksum changed. Submit a new project.")
         try:
             with zipfile.ZipFile(directory / "project.zip") as archive:
                 infos = archive.infolist()
@@ -320,6 +401,8 @@ class JobStore:
                     raise JobError("Package must contain only project.blend, manifest.json and declared assets.")
                 if archive.getinfo("project.blend").file_size < 12:
                     raise JobError("Project file is empty or corrupt.")
+                if total + sum(x["size"] for x in self.cache()) > self.config.max_cache_bytes:
+                    raise JobError("Snapshot cache full. Remove unused snapshots and click Render missing frames.")
                 if shutil.disk_usage(directory).free < total + 100 * 1024 ** 2:
                     raise JobError("Not enough space to unpack the project and resources.")
                 # Validate all members before publishing any files to the job.
@@ -343,6 +426,8 @@ class JobStore:
                                     raise JobError("Project exceeded the unpacking limit.")
                                 digest.update(block)
                                 dest.write(block)
+                        if info.filename == "project.blend":
+                            project_hash = digest.hexdigest()
                         if member_size != info.file_size:
                             raise JobError("Incomplete package member: " + info.filename)
                         if info.filename in declared and digest.hexdigest() != declared[info.filename]["sha256"]:
@@ -351,12 +436,18 @@ class JobStore:
                         if project.read(7) != b"BLENDER":
                             raise JobError("Invalid Blender project header.")
                     if (staging / "assets").exists():
+                        if (directory / "assets").exists():
+                            # Interrupted publish with the original verified ZIP still present.
+                            shutil.rmtree(directory / "assets")
                         os.replace(staging / "assets", directory / "assets")
                     os.replace(staging / "project.blend", directory / "project.blend")
-                    atomic_json(directory / "resources.json", {"schema": manifest["schema"], "assets": assets})
+                    self.publish_snapshot(job_id, directory, manifest, project_hash, total)
         except (zipfile.BadZipFile, ValueError, KeyError, RuntimeError, TypeError) as exc:
             raise JobError("Invalid project package: " + str(exc)) from exc
         (directory / "project.zip").unlink(missing_ok=True)
+        return directory
+
+    file_hash = staticmethod(digest)
 
     def output(self, job):
         if "output_path" not in job:
@@ -401,7 +492,14 @@ class JobStore:
         if job["status"] not in TERMINAL:
             return []
         output = self.output(job)
-        return [{"name": p.name, "size": p.stat().st_size} for p in sorted(output.iterdir())
+        if job.get("receipts"):
+            result = []
+            for n in frames(job):
+                item = inspect(self.directory(job_id), output, job, n)
+                if item:
+                    result.append({k:item[k] for k in ("name","size","sha256")})
+            return result
+        return [{"name": p.name, "size": p.stat().st_size, "sha256": digest(p)} for p in sorted(output.iterdir())
                 if self.result_name(job, p.name) and p.is_file() and not p.is_symlink() and p.resolve().parent == output.resolve()]
 
     def file(self, job_id, name):
@@ -416,6 +514,13 @@ class JobStore:
             raise JobError("Output file not found.", 404)
         if self.get(job_id)["status"] not in TERMINAL:
             raise JobError("Output is still being written.", 409)
+        if job.get("receipts"):
+            match = re.fullmatch(r"frame_(-?[0-9]+)\.[A-Za-z0-9]+",name)
+            if not match or int(match[1]) not in frames(job):
+                raise JobError("Image outside the selected range.",404)
+            record = inspect(self.directory(job_id),output,job,int(match[1]))
+            if not record or record["name"] != name:
+                raise JobError("Image changed. Verify frames before downloading.",409)
         return path
 
     def logs(self, job_id):
@@ -428,14 +533,30 @@ class JobStore:
             return f.read().decode("utf-8", "replace")
 
     def start(self):
-        self.worker = threading.Thread(target=self.run, name="rendash-render-queue", daemon=True)
-        self.worker.start()
+        with self.lock:
+            if self.worker and self.worker.is_alive():
+                return
+            self.worker = threading.Thread(target=self.run, name="rendash-render-queue", daemon=True)
+            self.worker.start()
+
+    def require_running(self):
+        if self.stopping.is_set():
+            raise JobError("The render node is shutting down. Restart it before submitting.", 503)
+
+    def stop_if_idle(self):
+        with self.lock:
+            if self.uploading or self.checking or any(job["committed"] and job["status"] not in TERMINAL
+                                     for job in self.jobs.values()):
+                return False
+            self.stopping.set()
+            self.changed.set()
+            return True
 
     def stop(self):
         self.stopping.set()
         self.changed.set()
         if self.worker:
-            self.worker.join(timeout=15)
+            self.worker.join()
 
     @staticmethod
     def terminate(process):
@@ -459,11 +580,31 @@ class JobStore:
                     self.update(job_id, status="Preparing", detail="Validating project package")
             if job_id:
                 try:
-                    self.unpack(job_id)
-                    if self.get(job_id)["status"] != "Cancelled":
+                    try:
+                        lease = exclusive(self.root / "renderer.lock")
+                    except OSError as exc:
+                        raise JobError("Another Blender worker is still writing. Wait for it to finish, then retry.") from exc
+                    with lease:
+                        self.unpack(job_id)
+                        if self.get(job_id)["status"] == "Cancelled":
+                            continue
+                        missing = self.scan(job_id, quarantine=True)
+                        if not missing:
+                            self.update(job_id,status="Completed",detail="All frames verified",finished_at=now())
+                            continue
+                        job = self.get(job_id)
+                        if job.get("interruptions",0) >= 3 and missing[0] == job.get("attempt_frame"):
+                            raise JobError("Repeated interruption at frame %s. Check GPU, free space and logs, then retry." % missing[0])
+                        self.update(job_id, attempt_frame=missing[0], receipts=True,
+                                    interruptions=job.get("interruptions",0) if missing[0]==job.get("attempt_frame") else 0)
+                        atomic_json(self.directory(job_id)/"plan.json", {"missing":missing})
+                    if not self.stopping.is_set():
                         self.render(job_id)
                 except Exception as exc:
-                    self.update(job_id, status="Failed", error=str(exc), detail="Render failed")
+                    if self.get(job_id).get("cancel_requested"):
+                        self.update(job_id,status="Cancelled",detail="Cancelled by user")
+                    else:
+                        self.update(job_id, status="Failed", error=str(exc), detail="Render failed")
             else:
                 self.changed.wait(1)
                 self.changed.clear()
@@ -471,13 +612,20 @@ class JobStore:
     def render(self, job_id):
         directory = self.directory(job_id)
         script = Path(__file__).parent / "scripts" / "render.py"
-        output = self.output(self.get(job_id))
+        job = self.get(job_id)
+        output = self.output(job)
+        if not (directory/"plan.json").exists():
+            missing = self.scan(job_id,quarantine=True)
+            atomic_json(directory/"plan.json",{"missing":missing})
+            self.update(job_id,attempt_frame=missing[0] if missing else None,receipts=True)
+            job = self.get(job_id)
+        project = self.directory(job["snapshot_owner"])
         command = [self.config.blender, "--background", "--factory-startup", "--disable-autoexec", "--log", "render",
-                   "--python-exit-code", "20", "--python", str(script), "--", str(directory), str(output)]
+                   "--python-exit-code", "20", "--python", str(script), "--", str(directory), str(output), str(project)]
         with self.lock:
             if self.get(job_id)["status"] == "Cancelled":
                 return
-            self.update(job_id, status="Rendering", detail="Starting Blender", started_at=now())
+            self.update(job_id, status="Rendering", detail="Starting Blender", started_at=now(), resumed_saved=job["saved_frames"], current_frame=job["attempt_frame"])
         # Keep stdout out of a PIPE: a full pipe can deadlock cancellation/long renders.
         with (directory / "render.log").open("wb") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
@@ -527,19 +675,18 @@ class JobStore:
         job = self.get(job_id)
         total = self.frame_count(job)
         output = self.output(job)
-        saved = len({p.stem for p in output.iterdir() if re.fullmatch(r"frame_-?[0-9]+\.[A-Za-z0-9]+", p.name)
-                     and self.result_name(job, p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size})
+        saved = total - len(self.scan(job_id))
         self.update(job_id, saved_frames=saved, total_frames=total, progress=saved / total)
         if job.get("cancel_requested"):
             self.update(job_id, status="Cancelled", detail="Cancelled by user", finished_at=now())
         elif self.stopping.is_set():
-            self.update(job_id, status="Failed", error="Node stopped during rendering. Submit the job again.")
+            self.update(job_id, status="Queued", detail="Resume after restart")
         elif timed_out:
             self.update(job_id, status="Failed", error="Render exceeded the node time limit.")
         elif process.returncode != 0:
             self.update(job_id, status="Failed", error=error or "Blender exited with code %s. See render log." % process.returncode)
         elif saved != total:
             self.update(job_id, status="Failed", detail="Output incomplete",
-                        error=f"Found {saved} of {total} expected images in {output}. Check the output drive and free space, then resubmit.")
+                        error=f"Found {saved} of {total} expected images in {output}. Check the output drive and free space, then click Render missing frames.")
         else:
             self.update(job_id, status="Completed", detail="Render complete", finished_at=now())

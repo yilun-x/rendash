@@ -91,6 +91,7 @@ class Config:
     allowed_networks: tuple = ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10")
 
     output_folders: tuple = ()
+    max_cache_bytes: int = 64 * 1024 ** 3
 
     def validate(self):
         if (not isinstance(self.output_folders, (list, tuple)) or len(self.output_folders) > 32 or
@@ -111,7 +112,7 @@ class Config:
             raise ValueError("Port must be between 1 and 65535.")
         if self.gpu_backend not in {"AUTO", "OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"}:
             raise ValueError("Unsupported GPU backend.")
-        if min(self.max_upload_bytes, self.max_project_bytes, self.max_jobs,
+        if min(self.max_cache_bytes, self.max_upload_bytes, self.max_project_bytes, self.max_jobs,
                self.upload_timeout, self.render_timeout) <= 0:
             raise ValueError("Limits must be positive.")
         if not Path(self.data_dir).is_absolute():
@@ -120,7 +121,10 @@ class Config:
     def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json(path, asdict(self))
+        settings=asdict(self)
+        if self.max_cache_bytes==64*1024**3:
+            settings.pop("max_cache_bytes")
+        atomic_json(path,settings)
         try:
             path.chmod(0o600)
         except OSError:

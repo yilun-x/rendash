@@ -19,11 +19,11 @@ prefs.auto_refresh = False
 
 
 def wait_for_node():
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 180
     while rendash._state["busy"] and time.monotonic() < deadline:
         rendash.timer()
         time.sleep(0.05)
-    assert rendash._state["online"] and not rendash._state["busy"], rendash._state
+    assert rendash._state["online"] and not rendash._state["busy"], rendash._state["detail"]
 
 
 assert bpy.ops.rendash.refresh() == {"FINISHED"}

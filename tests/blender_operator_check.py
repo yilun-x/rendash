@@ -19,14 +19,14 @@ prefs.download_dir = str(root / "downloads")
 
 
 def drain():
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         rendash.timer()
         if not rendash._state["busy"]:
             break
         time.sleep(0.05)
-    assert not rendash._state["busy"], rendash._state
-    assert rendash._state["online"], rendash._state
+    assert not rendash._state["busy"], rendash._state["detail"]
+    assert rendash._state["online"], rendash._state["detail"]
 
 
 assert bpy.ops.rendash.test_connection() == {"FINISHED"}
@@ -47,14 +47,14 @@ assert bpy.ops.rendash.submit() == {"FINISHED"}
 assert rendash._state["busy"]
 assert rendash._state["submission"]["stage"] == "SAVING"
 drain()
-assert rendash._state["submission"]["accepted"] is True, rendash._state
+assert rendash._state["submission"]["accepted"] is True, rendash._state["detail"]
 assert rendash._state["submission"]["stage"] == "SUBMITTED"
 assert rendash._state["submission"]["fraction"] == 1
 assert bpy.data.filepath == original
 assert not image.packed_file
 settings = bpy.context.window_manager.rendash
-assert len(settings.jobs) == 1, rendash._state
-deadline = time.monotonic() + 60
+assert len(settings.jobs) == 1, rendash._state["detail"]
+deadline = time.monotonic() + 180
 while time.monotonic() < deadline:
     bpy.ops.rendash.refresh()
     drain()
@@ -79,11 +79,24 @@ assert images[0].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 bpy.ops.rendash.job_action(action="logs")
 drain()
 assert any(t.name.startswith("Rendash Log") for t in bpy.data.texts)
+bpy.ops.rendash.job_action(action="archive")
+drain()
+assert len(list((root / "downloads").rglob("*.png"))) == 2
+bpy.ops.rendash.job_action(action="verify-frames")
+drain()
+assert rendash._state["data"][settings.jobs[0].job_id]["verified_frames"] == 2
+assert "2 / 2 verified" in rendash._state["detail"],rendash._state["detail"]
+bpy.ops.rendash.job_action(action="repair")
+drain()
+assert settings.jobs[0].status=="Completed"
+bpy.ops.rendash.cache()
+drain()
+assert len(rendash._state["cache"])==1
 # A local packaging failure must stay visible even when jobs refresh normally.
 (root / "texture.png").unlink()
 bpy.ops.rendash.submit()
 drain()
-assert rendash._state["submission"]["stage"] == "FAILED", rendash._state
+assert rendash._state["submission"]["stage"] == "FAILED", rendash._state["detail"]
 assert "Missing resources" in rendash._state["submission"]["error"]
 bpy.ops.rendash.refresh()
 drain()

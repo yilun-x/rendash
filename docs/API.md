@@ -6,7 +6,7 @@ from its configured private subnet. That marker is public and does not grant
 access on the Tailscale listener. Request/response JSON is UTF-8.
 Control bodies are limited to 16 KiB. Uploads require one Content-Length and no
 Transfer-Encoding. Errors are `{"error":"human-readable explanation"}` with
-400/401/403/404/409/411/413/500/503/507 as appropriate. No CORS. IPv4 transport.
+400/401/403/404/409/411/413/416/422/500/503/507 as appropriate. No CORS. IPv4 transport.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
@@ -73,8 +73,7 @@ becomes Cancelled after process exit. Progress is completed frames / total frame
 Cycles sample lines appear in detail. Device entries report the selected Cycles
 compute devices; these are not hardware utilization telemetry.
 
-On restart, Queued work is resumed. Committed Preparing/Rendering work becomes
-Failed; uncommitted uploaded jobs can be committed again. `upload.part` is removed.
+On restart, Queued work resumes. See recovery below for committed Preparing/Rendering work. Uncommitted uploaded jobs can be committed again. A legacy single-stream `upload.part` is removed.
 Uploads cannot replace an already committed job. Incomplete uncommitted jobs should
 be cancelled by ID; v0.1 does not expire or delete them automatically.
 
@@ -86,3 +85,16 @@ contains the confirmed byte offset. Replaying an acknowledged chunk of the same
 package leaves the offset unchanged. Then POST {} to `verify-upload` on that job
 before commit. A successful verification can be confirmed with GET on the job.
 The original single PUT route remains available.
+
+## 0.4 recovery extensions
+
+All routes below inherit the existing token and trusted-LAN checks. Node authorization grants access to all jobs and snapshots on that node. There are no per-project accounts. No endpoint accepts a local filesystem path as a snapshot reference.
+
+- Health includes the stable data-directory identifier `node_id`, `cache_limit` in bytes and `capabilities` containing `request_id`, `snapshots`, `frame_recovery`, `range_download`. The client checks the original address, port and identity before recovery. A node ID supplements authentication.
+- POST `/v1/jobs` optionally accepts `request_id` (32 lowercase hex digits), `package_size` and `package_sha256`. Resend identical JSON values with the same ID to retrieve the same job and folder, including after a node restart. A changed request returns 409. Keep job history throughout retries. POST `/v1/requests/{request_id}/cancel` with `{}` cancels ambiguous creates and blocks late arrival of a cancelled request.
+- GET `/v1/jobs/{id}` returns `request_id`, package identity when supplied, `upload_total`, `upload_sha256` and `upload_offset` once chunks start. Offset is the confirmed byte count, initially zero. Check identity, size and digest before seeking. A full offset still requires verify-upload unless `uploaded` is true. If `committed` is true, track the job. Extra bytes after the last durable checkpoint are truncated at restart. Corrupt checkpoints require attention.
+- After extraction, `snapshot_id` is an opaque node-issued reference. `content_sha256` covers the blend hash and sorted asset names, sizes and hashes. POST a new job with `snapshot_id`, range options and a new request ID. It is already uploaded and needs only commit. The node verifies the unpacked content and media requirements before rendering. A missing snapshot requires a fresh upload. Ordinary submissions always upload and never infer snapshot identity from a path or filename.
+- GET `/v1/snapshots` returns `snapshots` with `id`, `sha256`, `name`, `size` and `in_use`. POST `/v1/snapshots/{id}/remove` with `{}` removes an idle snapshot and disables reuse and repair for dependents. A busy snapshot returns 409. The optional node setting `max_cache_bytes` limits published unpacked snapshots. Staging, uncommitted ZIPs, job history and output images require additional space.
+- POST `/v1/jobs/{id}/verify-frames` or `/v1/jobs/{id}/repair` with `{}` on a stopped 0.4 job returns job metadata and `missing_frames`. Repair can queue the same job if the snapshot or validated archive is available. Cancelled jobs cannot be restarted. `saved_frames` describes published images during rendering. `verified_frames` is the count from the last scan. `current_frame` is relevant only during rendering. An interrupted 0.4 job is requeued, rescanned and given only missing frame numbers. Legacy interrupted jobs without verifiable state fail closed. `cancel_requested` survives restart.
+- GET `/v1/jobs/{id}/files` returns `name`, `size`, `sha256` after rendering stops. An active job's empty list has no progress meaning. GET `/v1/jobs/{id}/files/{name}` provides `Accept-Ranges: bytes`, a quoted SHA-256 ETag and a length. Single `Range: bytes=N-` or `bytes=N-M` requests may include `If-Range`. Validate 206, starting offset, end, total, length and ETag before appending. A stale validator returns a full 200. An invalid range returns 416. Never append either response to an existing partial. Verify SHA-256 before publishing. The on-demand archive is a whole 200 response without resumption.
+- Legacy clients can still upload, commit, list and download through v1. On older servers with no capabilities, the add-on retains the original routes and hides the recovery controls. Lost create responses on those servers require manual inspection.

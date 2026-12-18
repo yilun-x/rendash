@@ -6,7 +6,8 @@ import subprocess
 import time
 import zipfile
 
-from .client import ClientError
+from .client import ClientError, TransportError
+from .transfers import Transfer
 
 
 class SubmissionUnconfirmed(ClientError):
@@ -26,7 +27,7 @@ def version_problem(local, remote):
     return ""
 
 
-def submit_snapshot(client, blender, snapshot, options, notify, stopped):
+def submit_snapshot(client, blender, snapshot, options, notify, stopped, root=None, progress=None):
     snapshot = Path(snapshot)
     folder = snapshot.parent
     archive = folder / "project.zip"
@@ -54,7 +55,14 @@ def submit_snapshot(client, blender, snapshot, options, notify, stopped):
     if archive.stat().st_size > health["max_upload_bytes"]:
         raise ClientError("This project exceeds the node's upload limit. Reduce the project or texture size, or ask the node owner to raise the limit.")
     notify({"stage": "CREATING", "title": "Creating remote task", "fraction": None})
-    job_id = client.request("POST", "jobs", options)["id"]
+    if root and "request_id" in health.get("capabilities",[]) and health.get("node_id"):
+        notify({"stage":"CHECKSUM","title":"Saving verified project for recovery","fraction":None})
+        task=Transfer.new(root,client,health,"upload",archive=archive,options=options)
+        return task.run(client, progress or (lambda _: None), stopped)
+    try:
+        job_id = client.request("POST", "jobs", options)["id"]
+    except TransportError as exc:
+        raise SubmissionUnconfirmed("Legacy node lost the creation reply. Refresh Jobs and check for a matching task before resubmitting.") from exc
     notify({"stage": "CREATING", "title": "Remote task created; project not submitted yet",
             "job_id": job_id, "fraction": None})
     committing = False
@@ -77,10 +85,6 @@ def submit_snapshot(client, blender, snapshot, options, notify, stopped):
                 raise SubmissionUnconfirmed("The node verified the upload. Click Check Submission to confirm the render.") from exc
         if job["committed"]:
             return job  # A lost commit response is a confirmed success on readback.
-        try:
-            client.request("POST", "jobs/" + job_id + "/cancel", {})
-        except Exception:
-            pass
         raise original
 
 

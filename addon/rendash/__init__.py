@@ -1,11 +1,12 @@
 bl_info = {
-    "name": "Rendash", "author": "Rendash contributors", "version": (0, 3, 1),
+    "name": "Rendash", "author": "Rendash contributors", "version": (0, 4, 0),
     "blender": (4, 2, 0), "location": "3D Viewport > Sidebar > Rendash",
     "description": "Render remotely. Keep creating locally.", "category": "Render",
 }
 
 import json
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,12 +20,13 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 # Blender can reload an add-on's entrypoint while keeping its previous helper
 # modules cached. Refresh them in dependency order when enabling an update.
 import importlib
-for _helper in ("feedback", "client", "submission"):
+for _helper in ("feedback", "client", "transfers", "submission"):
     _module = sys.modules.get(__package__ + "." + _helper)
     if _module is not None:
         importlib.reload(_module)
 
 from .client import Client, ClientError, parse_pairing_code
+from .transfers import Transfer, ranges
 from .discovery import LAN_PROOF, discover
 from .feedback import duration_text, render_feedback, size_text
 from .submission import SubmissionUnconfirmed, submit_snapshot, version_problem
@@ -299,7 +301,11 @@ class RENDASH_OT_submit(bpy.types.Operator):
             self.report({"ERROR"}, error)
             return {"CANCELLED"}
         try:
-            temporary = tempfile.TemporaryDirectory(prefix="rendash-")
+            root = _state["root"]
+            root.mkdir(exist_ok=True,parents=True)
+            if shutil.disk_usage(root).free < 2*Path(bpy.data.filepath).stat().st_size + 64*1024**2:
+                raise OSError("Free space on the Blender preferences drive before packing.")
+            temporary = tempfile.TemporaryDirectory(prefix="capture-",dir=root)
         except OSError as exc:
             _state["detail"] = "Could not create a temporary folder. Check free disk space and try again. " + str(exc)
             return {"CANCELLED"}
@@ -344,12 +350,9 @@ class RENDASH_OT_submit(bpy.types.Operator):
                     def work(stopped):
                         try:
                             job = submit_snapshot(c, blender, snapshot, options,
-                                                  lambda data: emit(("submission_progress", data)), stopped.is_set)
-                            emit(("submitted", job))
-                            try:
-                                emit(("jobs", c.request("GET", "jobs")["jobs"]))
-                            except Exception:
-                                emit(("notice", "Render accepted. Job refresh is temporarily unavailable; click Refresh Jobs."))
+                                                  lambda data: emit(("submission_progress", data)), stopped.is_set,
+                                                  root,transfer_update)
+                            transfer_result(c,job)
                         finally:
                             temporary.cleanup()
                     launch(work, quiet=True, reserved=True, submission=True)
@@ -368,6 +371,179 @@ class RENDASH_OT_submit(bpy.types.Operator):
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         return {"FINISHED"}
+
+
+
+def transfer_update(data):
+    emit(("transfer", data))
+
+
+def transfer_result(c, result):
+    if result and result.get("downloaded"):
+        emit(("preview" if result.get("preview") else "downloaded",result["downloaded"]))
+    elif result and result.get("cancelled"):
+        emit(("notice","Cancellation confirmed."))
+    elif result:
+        emit(("submitted", result))
+    if result:
+        try:
+            health=c.request("GET","health")
+            emit(("connected",(health,(c.host,c.port,c.token),False)))
+            emit(("jobs",c.request("GET","jobs")["jobs"]))
+        except Exception:
+            emit(("notice","Transfer finished. Refresh Jobs to reconnect."))
+
+
+def service_transfers():
+    pending = Transfer.pending(_state["root"])
+    _state["pending"] = pending
+    if _state["busy"] or not pending or not preferences().token:
+        return False
+    for d in pending:
+        if ((d["host"],d["port"])!=endpoint()[:2] or d["stage"] in {"Paused","Needs attention"}
+                or time.time()<d["retry"] or time.monotonic()<_state["next_transfer"]):
+            continue
+        task = Transfer(_state["root"]/d["id"])
+        c = client()
+        def work(stop):
+            result=task.run(c,transfer_update,stop.is_set)
+            transfer_result(c,result)
+        _state["next_transfer"]=time.monotonic()+.8
+        return launch(work, quiet=True)
+    return False
+
+
+class RENDASH_OT_transfer(bpy.types.Operator):
+    bl_idname="rendash.transfer"
+    bl_label="Transfer"
+    key: StringProperty()
+    action: StringProperty()
+
+    def execute(self, context):
+        if not any(d["id"]==self.key for d in _state["pending"]):
+            return {"CANCELLED"}
+        try:
+            Transfer(_state["root"]/self.key).control(self.action)
+            _state["next_transfer"]=0
+            service_transfers()
+        except Exception as exc:
+            self.report({"ERROR"},str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RENDASH_OT_more(bpy.types.Operator):
+    bl_idname="rendash.more"
+    bl_label="Render more frames"
+    bl_description="Use the selected remote snapshot. Local edits require Submit Render"
+    intervals: StringProperty(name="Ranges",description="Inclusive ranges separated by commas. Optional :step per range")
+    step: IntProperty(name="Step",default=1,min=1,max=1048574)
+    source: StringProperty(options={"HIDDEN"})
+
+    def invoke(self,context,event):
+        self.source=selected_job(context).job_id
+        self.intervals=f"{context.scene.frame_start}-{context.scene.frame_end}"
+        self.step=context.scene.frame_step
+        return context.window_manager.invoke_props_dialog(self,width=390)
+
+    def draw(self,context):
+        self.layout.label(text="Uses the saved snapshot. Local edits are excluded.")
+        self.layout.prop(self,"intervals")
+        self.layout.label(text="Example   1-11:2, 20-30, 42")
+        self.layout.prop(self,"step")
+        self.layout.label(text="Each range gets its own render folder.")
+
+    def execute(self,context):
+        job=selected_job(context)
+        if not job or _state["busy"] or (self.source and job.job_id!=self.source) or endpoint()!=_state["endpoint"]:
+            return {"CANCELLED"}
+        info=_state["data"][job.job_id]
+        try:
+            items=ranges(self.intervals,self.step)
+            base={k:info[k] for k in ("name","device","output_location","output_subfolder","snapshot_id") if k in info}
+            if not base.get("snapshot_id"):
+                raise ClientError("Use Submit Render to upload a fresh project.")
+            c=client()
+            for item in items:
+                Transfer.new(_state["root"],c,_state["health"],"reuse",options={**base,**item})
+            _state["submission"]=None
+            _state["detail"]="Project verified · No upload needed"
+            _state["next_transfer"]=0
+            service_transfers()
+        except Exception as exc:
+            self.report({"ERROR"},str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class RENDASH_OT_cache(bpy.types.Operator):
+    bl_idname="rendash.cache"
+    bl_label="Remove saved snapshot?"
+    bl_description="Remove this cached project for all jobs. Rendered images stay on the PC"
+    snapshot: StringProperty()
+
+    def invoke(self,context,event):
+        if self.snapshot:
+            return context.window_manager.invoke_confirm(self,event)
+        return self.execute(context)
+
+    def execute(self,context):
+        c=client()
+        sid=self.snapshot
+        if sid:
+            c.validate_job_id(sid)
+        def work(stop):
+            if sid:
+                c.request("POST","snapshots/"+sid+"/remove",{})
+                emit(("jobs",c.request("GET","jobs")["jobs"]))
+            emit(("cache",c.request("GET","snapshots")["snapshots"]))
+        launch(work)
+        return {"FINISHED"}
+
+
+def draw_transfers(layout):
+    for d in _state.get("pending",[]):
+        box=layout.box()
+        stage=d["stage"]
+        box.alert=stage=="Needs attention"
+        if d["action"]=="cancel":
+            box.label(text="Cancellation pending")
+        title=d.get("options",{}).get("name","Download")
+        if d["kind"]=="reuse":
+            opts=d["options"]
+            title+=f" · {opts['frame_start']}–{opts['frame_end']}"
+        box.label(text=title)
+        if (d["host"],d["port"])!=endpoint()[:2]:
+            wrapped(box,"Reconnect to the original node " + d["host"] + " to continue.")
+        box.label(text=stage)
+        if d["kind"]=="download":
+            done=d.get("verified",0)
+            box.progress(factor=done/d["count"],type="BAR",text=f"{done} of {d['count']} files verified")
+            if d.get("file_size") and d["offset"]:
+                box.label(text=size_text(d["offset"])+" / "+size_text(d["file_size"]))
+        elif d["kind"]=="upload":
+            fraction=d["offset"]/d["total"]
+            box.progress(factor=fraction,type="BAR",text=f"{fraction:.2%} uploaded")
+            box.label(text=size_text(d["offset"])+" / "+size_text(d["total"]))
+            if stage=="Uploading" and time.time()-d["updated"]>=6:
+                wrapped(box,"Waiting for the node to confirm the next chunk.")
+            if stage=="Uploading" and d.get("rate") and time.time()-d["updated"]<6:
+                box.label(text=size_text(d["rate"])+"/s · "+duration_text(d["remaining"])+" left")
+        if stage=="Waiting for network":
+            box.label(text=f"Retry in {max(0,int(d['retry']-time.time()+.9))}s")
+        if stage=="Needs attention":
+            wrapped(box,d["message"])
+        row=box.row(align=True)
+        controls=[]
+        if stage in {"Paused","Waiting for network","Needs attention"}:
+            controls.append(("Resume" if stage=="Paused" else "Retry now",d["action"] if d["action"]=="cancel" else "run"))
+        if d["action"]!="cancel":
+            if stage!="Paused":
+                controls.append(("Pause","pause"))
+            controls.append(("Cancel","cancel"))
+        for label,action in controls:
+            op=row.operator("rendash.transfer",text=label)
+            op.key,op.action=d["id"],action
 
 
 class RENDASH_OT_action(bpy.types.Operator):
@@ -391,14 +567,37 @@ class RENDASH_OT_action(bpy.types.Operator):
             files = list(_state["files"]) if _state["files_job"] == job_id else []
             index = context.window_manager.rendash.result_index
             name = files[min(index, len(files) - 1)]["name"] if files else None
+            health = dict(_state["health"])
+            root = _state["root"]
+            if action=="cancel":
+                active=next((d for d in _state["pending"] if d.get("job_id")==job_id and d["kind"]!="download"),None)
+                if active:
+                    Transfer(root/active["id"]).control("cancel")
+                    service_transfers()
+                    return {"FINISHED"}
+            if action in {"archive","download","preview"} and any(
+                    d.get("job_id")==job_id and d["kind"]=="download" for d in _state["pending"]):
+                raise ClientError("Resume or cancel this job's existing download first.")
             def work(stop):
-                if action == "cancel":
+                if action in {"verify-frames","repair"}:
+                    reply=c.request("POST","jobs/"+job_id+"/"+action,{})
+                    emit(("notice",f"{reply['verified_frames']} / {reply['total_frames']} verified · {len(reply['missing_frames'])} missing"))
+                    emit(("invalidate",job_id))
+                    emit(("jobs",c.request("GET","jobs")["jobs"]))
+                elif action == "cancel":
                     c.request("POST", "jobs/" + job_id + "/cancel", {})
                     emit(("jobs", c.request("GET", "jobs")["jobs"]))
                 elif action == "logs":
                     emit(("logs", (job_id, c.request("GET", "jobs/" + job_id + "/logs")["text"])))
                 elif action == "files":
                     emit(("files", (job_id, c.request("GET", "jobs/" + job_id + "/files")["files"])))
+                elif action in {"download","preview","archive"} and "range_download" in health.get("capabilities",[]):
+                    if not files:
+                        raise ClientError("Click View Results first.")
+                    items=files if action=="archive" else [next(item for item in files if item["name"]==name)]
+                    task=Transfer.new(root,c,health,"download",output=str(output),job_id=job_id,
+                                      count=len(items),files=items,preview=action=="preview")
+                    transfer_result(c,task.run(c,transfer_update,stop.is_set))
                 elif action in {"download", "preview"}:
                     if not name:
                         raise ClientError("Click View Results and select an output file first.")
@@ -466,6 +665,8 @@ def draw_submission(layout):
         wrapped(box, data["error"])
         if stage == "UNKNOWN":
             box.operator("rendash.refresh", text="Check Submission", icon="FILE_REFRESH")
+            if not data.get("job_id"):
+                box.operator("rendash.dismiss_unknown",text="I checked the job list")
         elif "Missing resources:" in data["error"]:
             box.operator("file.find_missing_files", text="Find Missing Files", icon="FILE_FOLDER")
             wrapped(box, "Choose the folder containing your source files, then submit again.")
@@ -483,6 +684,19 @@ def draw_submission(layout):
             box.label(text="Time remaining: unavailable for this step.")
     if data.get("job_id"):
         box.label(text="Job: " + data["job_id"][:12])
+
+
+class RENDASH_OT_dismiss(bpy.types.Operator):
+    bl_idname="rendash.dismiss_unknown"
+    bl_label="I checked the job list"
+    bl_description="Enable new submissions after reviewing the legacy node. No job will be created or cancelled"
+
+    def execute(self,context):
+        data=_state.get("submission") or {}
+        if data.get("stage")!="UNKNOWN" or data.get("job_id"):
+            return {"CANCELLED"}
+        _state["submission"]=None
+        return {"FINISHED"}
 
 
 class RENDASH_OT_copy_error(bpy.types.Operator):
@@ -533,8 +747,29 @@ class RENDASH_PT_panel(bpy.types.Panel):
         if _state["detail"]:
             wrapped(layout.box(), _state["detail"])
         draw_submission(layout)
+        draw_transfers(layout)
+        if not connected and _state["last_seen"] and _state["endpoint"]==endpoint():
+            last=selected_job(context)
+            if last:
+                wrapped(layout,f"Last confirmed {_state['last_seen']} · {last.name} · {max(0,last.saved_frames)} of {last.total_frames} saved")
         if not connected:
             return
+        capabilities=_state["health"].get("capabilities",[])
+        if "request_id" not in capabilities:
+            wrapped(layout,"Legacy node · Keep Blender open. Transfers may restart from zero. Upgrade the node for recovery.")
+        if p.show_connection and "snapshots" in capabilities:
+            connection.operator("rendash.cache",text="Refresh project cache")
+            if _state["cache"] is not None:
+                entries=_state["cache"]
+                connection.label(text=size_text(sum(i["size"] for i in entries))+" / "+size_text(_state["health"]["cache_limit"]))
+                wrapped(connection,"Removing a snapshot disables repair and reuse for all its jobs. Images stay saved.")
+                for entry in entries:
+                    row=connection.row()
+                    row.label(text=entry["name"]+" · "+entry["id"][:6]+" · "+size_text(entry["size"]))
+                    if entry["in_use"]:
+                        row.label(text="In use")
+                    else:
+                        row.operator("rendash.cache",text="Remove").snapshot=entry["id"]
         problem = version_problem(bpy.app.version_string, _state["health"].get("blender_version"))
         if problem:
             box = layout.box()
@@ -563,7 +798,11 @@ class RENDASH_PT_panel(bpy.types.Panel):
             wrapped(submit, "Save this project before submitting a render.")
             submit.operator("wm.save_as_mainfile", text="Save Project", icon="FILE_TICK")
         elif not _state["submission"] or _state["submission"]["stage"] != "UNKNOWN":
-            submit.operator("rendash.submit", icon="RENDER_STILL")
+            line=submit.row()
+            line.enabled=not any(d["kind"]=="upload" and d["action"]!="cancel" and
+                (d["host"],d["port"])==endpoint()[:2] and d["options"]["name"]==Path(bpy.data.filepath).stem
+                for d in _state["pending"])
+            line.operator("rendash.submit", icon="RENDER_STILL")
         row = layout.row()
         row.label(text="Render Jobs")
         row.enabled = not _state["busy"]
@@ -571,8 +810,24 @@ class RENDASH_PT_panel(bpy.types.Panel):
         layout.template_list("RENDASH_UL_jobs", "", settings, "jobs", settings, "job_index", rows=4)
         job = selected_job(context)
         if job:
+            info=_state["data"].get(job.job_id,{})
             detail = layout.box()
+            if info.get("kind")=="ANIMATION":
+                detail.label(text=f"Frames {info['frame_start']}–{info['frame_end']} · Step {info['frame_step']}")
+            if info.get("snapshot_id"):
+                if p.show_connection:
+                    detail.label(text="Snapshot "+info["snapshot_id"][:6])
+                related=[j for j in _state["data"].values() if j.get("snapshot_id")==info["snapshot_id"] and j["status"]!="Cancelled"]
+                if len(related)>1:
+                    saved=sum(j["saved_frames"] for j in related)
+                    total=sum(j["total_frames"] for j in related)
+                    detail.progress(factor=min(1,saved/total),type="BAR",text=f"Snapshot · {saved} / {total} saved")
+            if info.get("verified_frames") is not None and job.status in {"Completed","Failed","Cancelled"}:
+                detail.label(text=f"{info['verified_frames']} / {job.total_frames} verified on render PC")
             detail.label(text=job.status + " · " + job.created_at[:19].replace("T", " ") + " UTC")
+            if info.get("upload_total") and not info["committed"] and job.status=="Preparing":
+                pct=info["upload_offset"]/info["upload_total"]
+                detail.progress(factor=pct,type="BAR",text=f"{pct:.2%} uploaded")
             if job.status not in {"Rendering", "Completed"}:
                 wrapped(detail, job.detail)
             if job.status == "Rendering":
@@ -582,7 +837,7 @@ class RENDASH_PT_panel(bpy.types.Panel):
                     wrapped(detail, job.render_label)
                 if job.render_eta:
                     wrapped(detail, job.render_eta)
-            if job.total_frames and job.saved_frames >= 0:
+            if job.total_frames and job.saved_frames >= 0 and not (job.status=="Completed" and "verified_frames" in info):
                 if job.total_frames == 1 and job.saved_frames == 1:
                     label = "Image saved on render PC"
                 elif job.total_frames == 1:
@@ -598,9 +853,18 @@ class RENDASH_PT_panel(bpy.types.Panel):
             if job.error:
                 wrapped(detail, "Error: " + job.error)
                 if job.status == "Failed":
-                    wrapped(detail, "Open View Log for details. After fixing the issue, submit the project again.")
+                    wrapped(detail, "Check View Log. Fix the issue before retrying.")
             actions = detail.column()
             actions.enabled = not _state["busy"] and endpoint() == _state["endpoint"]
+            if info.get("snapshot_id") and "snapshots" in capabilities:
+                actions.operator("rendash.more",text="Render more frames")
+            if (job.status in {"Completed","Failed","Cancelled"} and info.get("recovery_version")
+                    and info.get("committed") and "frame_recovery" in capabilities):
+                actions.operator("rendash.job_action",text="Verify frames").action="verify-frames"
+                if job.status!="Cancelled" and not info.get("cache_removed"):
+                    actions.operator("rendash.job_action",text="Render missing frames").action="repair"
+            if info.get("cache_removed"):
+                wrapped(detail,"Snapshot cleared. Use Submit Render to upload again.")
             row = actions.row(align=True)
             row.operator("rendash.job_action", text="View Log", icon="TEXT").action = "logs"
             if job.status not in {"Completed", "Failed", "Cancelled"}:
@@ -616,7 +880,7 @@ class RENDASH_PT_panel(bpy.types.Panel):
                         row = actions.row(align=True)
                         row.operator("rendash.job_action", text="Download").action = "download"
                         row.operator("rendash.job_action", text="Preview").action = "preview"
-                        actions.operator("rendash.job_action", text="Download All (.zip)").action = "archive"
+                        actions.operator("rendash.job_action", text="Download All" if "range_download" in capabilities else "Download ZIP · No resume").action = "archive"
                     else:
                         actions.label(text="No output files.")
 
@@ -650,7 +914,20 @@ def timer():
                             error=value["message"], fraction=None, accepted=None if value["uncertain"] else False)
                 _state["submission"] = data
                 print("Rendash submission:", value["message"])
+            elif kind=="transfer":
+                if value["kind"]!="download":
+                    _state["submission"]=None
+                if value["stage"]=="Waiting for network":
+                    _state.update(online=False,status="Offline",next_connect=0)
+                if value["stage"]=="Uploading" and _state["progress_owned"]:
+                    bpy.context.window_manager.progress_update(100*value["offset"]/value["total"])
+            elif kind=="invalidate":
+                _state.update(files=[],files_job="")
+            elif kind=="cache":
+                _state["cache"]=value
             elif kind == "submitted":
+                if not _state["submission"]:
+                    _state["submission"]={}
                 _state["submission"].update(stage="SUBMITTED", title="Upload confirmed · Render accepted", fraction=1.0,
                                             job_id=value["id"], remote_status=value["status"], accepted=True)
                 _state["focus_job"] = value["id"]
@@ -675,7 +952,7 @@ def timer():
             elif kind == "connected":
                 health, e, remember = value
                 if _state["endpoint"] != e:
-                    _state.update(files=[], files_job="")
+                    _state.update(files=[], files_job="",cache=None)
                 was_online = _state["online"]
                 _state.update(online=True, status=health["status"] + " · Blender " + health.get("blender_version", "unknown"),
                               endpoint=e, health=health)
@@ -688,6 +965,8 @@ def timer():
                 elif not was_online:
                     _state["detail"] = ""
             elif kind == "jobs":
+                _state["data"]={j["id"]:j for j in value}
+                _state["last_seen"]=time.strftime("%H:%M:%S")
                 settings = bpy.context.window_manager.rendash
                 current = selected_job(bpy.context)
                 old_id = _state["focus_job"] or (current.job_id if current else "")
@@ -732,7 +1011,7 @@ def timer():
                             area.spaces.active.text = block
                 _state["detail"] = "Log loaded. Open Blender's Text Editor and select: " + block.name
             elif kind == "downloaded":
-                _state["detail"] = "Saved: " + value
+                _state["detail"] = "Downloaded to this computer · " + value
             elif kind == "preview":
                 image = bpy.data.images.load(value, check_existing=True)
                 if bpy.context.screen:
@@ -752,13 +1031,15 @@ def timer():
         _state["detail"] = str(exc)
         _state["busy"] = False
     try:
-        if (not _state["busy"] and not _state["searched"] and not preferences().token
+        service_transfers()
+        if (not _state["busy"] and not _state["searched"] and not _state["pending"] and not preferences().token
                 and bpy.context.screen and not bpy.app.background
                 and any(area.type == "VIEW_3D" and area.spaces.active.show_region_ui
                         and any(region.type == "UI" and getattr(region, "active_panel_category", "") == "Rendash"
                                 for region in area.regions) for area in bpy.context.screen.areas)):
             scan_lan()
         elif (not _state["busy"] and preferences().auto_refresh and preferences().token
+                and not any(d["stage"]=="Waiting for network" and (d["host"],d["port"])==endpoint()[:2] for d in _state["pending"])
                 and (not _state["endpoint"] or endpoint() == _state["endpoint"])
                 and time.monotonic() >= _state["next_connect"] and time.monotonic() - _state["last_poll"] > 4):
             _state["last_poll"] = time.monotonic()
@@ -771,12 +1052,12 @@ def timer():
                     area.tag_redraw()
     except (KeyError, AttributeError):
         pass
-    except ClientError as exc:
+    except (ClientError,OSError,ValueError) as exc:
         _state.update(detail=str(exc), next_connect=time.monotonic() + 15)
     return 0.2
 
 
-classes = (RENDASH_Preferences, RENDASH_Job, RENDASH_Settings, RENDASH_UL_jobs,
+classes = (RENDASH_OT_dismiss, RENDASH_OT_transfer, RENDASH_OT_more, RENDASH_OT_cache, RENDASH_Preferences, RENDASH_Job, RENDASH_Settings, RENDASH_UL_jobs,
            RENDASH_OT_test, RENDASH_OT_pair, RENDASH_OT_discover, RENDASH_OT_connect_lan,
            RENDASH_OT_refresh, RENDASH_OT_submit, RENDASH_OT_action,
            RENDASH_OT_choose_output, RENDASH_MT_outputs, RENDASH_OT_copy_error, RENDASH_PT_panel)
@@ -785,7 +1066,8 @@ classes = (RENDASH_Preferences, RENDASH_Job, RENDASH_Settings, RENDASH_UL_jobs,
 def register():
     global _stop
     _stop = threading.Event()
-    _state.update(busy=False, online=False, status="Not connected", detail="", last_poll=0,
+    _state.update(root=Path(bpy.utils.user_resource("CONFIG"))/"rendash-transfers",pending=[],next_transfer=0,
+                  cache=None,data={},last_seen="",busy=False, online=False, status="Not connected", detail="", last_poll=0,
                   files=[], files_job="", endpoint=None, health={}, next_connect=0, discovered=[], searched=False, submission=None,
                   pending_capture=None, focus_job="", progress_owned=False)
     while not _events.empty():

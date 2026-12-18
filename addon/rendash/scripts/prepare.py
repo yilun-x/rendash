@@ -1,5 +1,6 @@
 """Pack a disposable snapshot in a separate Blender process."""
 import hashlib
+import shutil
 import json
 import os
 import time
@@ -74,6 +75,8 @@ def main():
     sources.insert(0, (project, "project.blend"))
     sizes["project.blend"] = project.stat().st_size
     total = sum(sizes.values())
+    if shutil.disk_usage(Path(archive_path).parent).free < total + 64 * 1024**2:
+        raise RuntimeError("Not enough space for the package. Free space on the Blender preferences drive and retry.")
     written, last_report = 0, 0
     assets = []
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:

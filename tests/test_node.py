@@ -101,6 +101,32 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(JobError):
             self.upload(job)
 
+    def test_tray_exit_waits_for_uploads_and_accepted_jobs(self):
+        job = self.store.create({})
+        with self.store.upload_slot(job["id"]):
+            self.assertFalse(self.store.stop_if_idle())
+        self.upload(job)
+        self.store.commit(job["id"])
+        self.assertFalse(self.store.stop_if_idle())
+        self.store.cancel(job["id"])
+        self.assertTrue(self.store.stop_if_idle())
+
+    def test_idle_exit_rejects_new_submissions_but_keeps_existing_job_status(self):
+        pending = self.store.create({})
+        self.upload(pending)
+        awaiting_upload = self.store.create({})
+        self.assertTrue(self.store.stop_if_idle())
+        with self.assertRaisesRegex(JobError, "shutting down"):
+            self.store.create({})
+        with self.assertRaisesRegex(JobError, "shutting down"):
+            self.store.commit(pending["id"])
+        with self.assertRaisesRegex(JobError, "shutting down"):
+            self.upload(awaiting_upload)
+        with self.assertRaisesRegex(JobError, "shutting down"):
+            with self.store.upload_slot(awaiting_upload["id"]):
+                self.fail("A new upload must not start during shutdown.")
+        self.assertTrue(self.store.get(pending["id"])["uploaded"])
+
     def test_checksum_failure_does_not_publish_partial_data(self):
         job = self.store.create({})
         blob = package()
@@ -254,8 +280,7 @@ class StoreTests(unittest.TestCase):
         (self.store.directory(uncommitted["id"]) / "upload.part").write_bytes(b"partial")
         restored = JobStore(self.config)
         self.assertEqual(restored.get(queued["id"])["status"], "Queued")
-        self.assertEqual(restored.get(active["id"])["status"], "Failed")
-        self.assertIn("restarted", restored.get(active["id"])["error"])
+        self.assertEqual(restored.get(active["id"])["status"], "Queued")
         self.assertTrue(restored.get(uncommitted["id"])["uploaded"])
         self.assertFalse((restored.directory(uncommitted["id"]) / "upload.part").exists())
 
@@ -378,7 +403,7 @@ class APITests(unittest.TestCase):
             result = self.client.upload(job["id"], path, chunk_size=CHUNK_BYTES)
         self.assertTrue(result["uploaded"])
         self.assertFalse(result["committed"])
-        self.assertEqual(offsets, [0, CHUNK_BYTES, CHUNK_BYTES, 2 * CHUNK_BYTES])
+        self.assertEqual(offsets, [0, CHUNK_BYTES, 2 * CHUNK_BYTES])
         self.assertEqual((self.store.directory(job["id"]) / "project.zip").read_bytes(), path.read_bytes())
 
     def test_partial_chunk_cannot_be_committed_and_bad_whole_checksum_is_rejected(self):

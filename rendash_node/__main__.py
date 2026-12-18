@@ -37,7 +37,7 @@ class NodeLock:
         self.file.close()
 
 
-def serve(config):
+def serve(config, config_path=None):
     config.validate()
     root = Path(config.data_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -51,6 +51,7 @@ def serve(config):
     lan_thread = None
     discovery = None
     control = None
+    tray = None
     stopped = threading.Event()
     try:
         info = probe(config.blender)
@@ -82,10 +83,26 @@ def serve(config):
         threading.Thread(target=watch_local_stop, name="Rendash local control", daemon=True).start()
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGTERM, stop)
+        if sys.platform == "win32" and config_path is not None:
+            try:
+                from .windows_tray import Tray
+
+                def quit_if_idle():
+                    if not store.stop_if_idle():
+                        return False
+                    stop()
+                    return True
+
+                tray = Tray(config_path, quit_if_idle)
+                tray.start()
+            except Exception:
+                logging.exception("Could not start the Rendash tray. Manage the node from Rendash Setup.")
         logging.info("Rendash listening on %s:%s (authenticated API)", config.host, config.port)
         server.serve_forever(poll_interval=0.5)
     finally:
         stopped.set()
+        if tray:
+            tray.close()
         if discovery:
             discovery.close()
         if lan_thread:
@@ -104,13 +121,17 @@ def serve(config):
 
 def main():
     parser = argparse.ArgumentParser(description="Rendash render node")
-    parser.add_argument("command", choices=["setup", "init", "serve", "probe"], nargs="?", default="setup")
+    parser.add_argument("command", choices=["setup", "dashboard", "init", "serve", "probe"], nargs="?", default="setup")
     parser.add_argument("--config", type=Path, default=default_root() / "config.json")
     parser.add_argument("--blender", help="Blender executable (init/probe)")
+    parser.add_argument("--check-only", action="store_true", help="Open Setup without starting an existing node")
     args = parser.parse_args()
     try:
         if args.command == "setup":
             from .setup_ui import launch
+            launch(args.config, start_existing=not args.check_only)
+        elif args.command == "dashboard":
+            from .dashboard import launch
             launch(args.config)
         elif args.command == "init":
             if args.config.exists():
@@ -126,7 +147,7 @@ def main():
             config = Config.load(args.config) if args.config.exists() else new_config()
             print(probe(args.blender or config.blender))
         else:
-            serve(Config.load(args.config))
+            serve(Config.load(args.config), args.config)
     except Exception as exc:
         print("Rendash:", str(exc), file=sys.stderr)
         if args.command == "serve":

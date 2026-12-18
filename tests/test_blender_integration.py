@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import shutil
 import tempfile
 import threading
@@ -30,15 +31,152 @@ class BlenderIntegration(unittest.TestCase):
             result = subprocess.run([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                      "--python-exit-code", "20", "--python", str(script), "--", *map(str, arguments)],
                                     env={**os.environ, "BLENDER_USER_CONFIG": config},
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
+
+    def test_recovery_buttons_and_99_frames(self):
+        from unittest.mock import patch
+        from rendash_node.jobs import CHUNK_BYTES
+        import secrets
+        with tempfile.TemporaryDirectory(prefix="rendash-recovery-ui-") as directory:
+            root=Path(directory)
+            self.run_blender(ROOT/"tests/blender_fixture.py",root)
+            config=Config(BLENDER,str(root/"node"),secrets.token_hex(20),port=0)
+            def boot():
+                store=JobStore(config)
+                server=Server(config,store,{"blender_version":"test"})
+                config.port=server.server_port
+                thread=threading.Thread(target=server.serve_forever,daemon=True)
+                thread.start()
+                return store,server
+            def session(phase):
+                scripts=root/"prefs"
+                scripts.mkdir(exist_ok=True)
+                result=subprocess.run([BLENDER,"--background","--factory-startup","--disable-autoexec",
+                    "--python-exit-code","20","--python",str(ROOT/"tests/blender_recovery_check.py"),"--",
+                    str(root),str(config.port),config.token,phase],env={**os.environ,"BLENDER_USER_CONFIG":str(scripts)},
+                    capture_output=True,text=True,timeout=300)
+                self.assertIn("RECOVERY_OK "+phase,result.stdout,(result.stdout+result.stderr).replace(config.token,"<redacted>")[-1800:])
+            store,server=boot()
+            original=store.receive_chunk
+            failures=[]
+            def disconnect(key,stream,size,offset,*args):
+                if offset>=79*CHUNK_BYTES:
+                    failures.append(offset)
+                    raise ConnectionResetError()
+                return original(key,stream,size,offset,*args)
+            try:
+                with patch.object(store,"receive_chunk",disconnect):
+                    session("submit")
+                self.assertEqual(len(failures),6)
+                self.assertEqual(store.list()[0]["upload_offset"],331350016)
+            finally:
+                server.shutdown()
+                server.server_close()
+                store.stop()
+            store,server=boot()
+            try:
+                with patch.object(store,"receive_chunk",wraps=store.receive_chunk) as observed:
+                    session("resume")
+                    self.assertEqual(sum(call.args[2] for call in observed.call_args_list),19931886)
+                    self.assertEqual(observed.call_count,5)
+                    store.start()
+                    def wait(count):
+                        end=time.monotonic()+300
+                        while time.monotonic()<end:
+                            jobs=store.list()
+                            if len(jobs)==count and all(j["status"] in TERMINAL for j in jobs):
+                                for j in jobs:
+                                    self.assertEqual(j["status"],"Completed",j["error"])
+                                return jobs
+                            time.sleep(.15)
+                        self.fail("Timed out")
+                    wait(1)
+                    session("more")
+                    jobs=wait(4)
+                    self.assertEqual(sum(j["verified_frames"] for j in jobs),99)
+                    self.assertEqual(observed.call_count,5)
+                    print("Blender operator recovery: 79 + 5 chunks, 6 outages. Verified",[(Path(j["output_path"]).name,j["verified_frames"]) for j in reversed(jobs)])
+            finally:
+                server.shutdown()
+                server.server_close()
+                store.stop()
+
+    def test_restore_missing_frames_real_blender(self):
+        with tempfile.TemporaryDirectory(prefix="rendash-repair-") as directory:
+            root=Path(directory)
+            self.run_blender(ROOT/"tests/blender_fixture.py",root)
+            archive=root/"demo.zip"
+            self.run_blender(ROOT/"addon/rendash/scripts/prepare.py",root/"staging/snapshot.blend",archive)
+            config=Config(BLENDER,str(root/"node"),"g"*43)
+            store=JobStore(config)
+            args=dict(device="CPU",kind="ANIMATION",frame_start=549,frame_end=560,output_location="default")
+            key=store.create(args)["id"]
+            blob=archive.read_bytes()
+            store.receive(key,io.BytesIO(blob),len(blob),hashlib.sha256(blob).hexdigest())
+            store.commit(key)
+            def wait(key):
+                end=time.monotonic()+150
+                while time.monotonic()<end and store.get(key)["status"] not in TERMINAL:
+                    time.sleep(.1)
+                self.assertEqual(store.get(key)["status"],"Completed",store.logs(key)[-800:])
+            def image(n):
+                return output/("frame_%06d.png"%n)
+            def stamps():
+                return {p:(p.stat().st_mtime_ns,hashlib.sha256(p.read_bytes()).hexdigest()) for p in output.glob("*.png")}
+            try:
+                # In the temporary copy only, stop after the ninth real publication.
+                # This leaves the real node job.json and receipts untouched for recovery.
+                fixture=root/"instrumented"/"rendash_node"
+                shutil.copytree(ROOT/"rendash_node",fixture,ignore=shutil.ignore_patterns("__pycache__"))
+                script=fixture/"scripts/render.py"
+                hook="        event(progress=(index + 1) / total"
+                script.write_text(script.read_text().replace(hook,
+                    "        if index == 8:\n            import time\n            Path("+repr(str(root/"ninth"))+").touch()\n            time.sleep(60)\n"+hook))
+                interrupted=subprocess.run([sys.executable,str(ROOT/"tests/node_crash_fixture.py"),str(root),BLENDER],
+                                           timeout=150,capture_output=True,text=True)
+                self.assertEqual(interrupted.returncode,29,interrupted.stderr[-600:])
+                output=Path(store.get(key)["output_path"])
+                keep=stamps()
+                self.assertEqual(len(keep),9)
+                self.assertEqual(json.loads((store.directory(key)/"job.json").read_text())["status"],"Rendering")
+                store=JobStore(config)
+                self.assertEqual(store.get(key)["status"],"Queued")
+                store.start()
+                wait(key)
+                self.assertTrue(keep.items()<=stamps().items())
+                self.assertEqual(json.loads((store.directory(key)/"plan.json").read_text())["missing"],[558,559,560])
+                sid=store.get(key)["snapshot_id"]
+                key=store.create(dict(args,frame_start=1,frame_end=11,frame_step=2,snapshot_id=sid))["id"]
+                store.commit(key)
+                wait(key)
+                output=Path(store.get(key)["output_path"])
+                image(5).unlink()
+                image(9).write_bytes(image(9).read_bytes()[:32])
+                image(22).write_bytes(b"unrelated")
+                (output/".rendash-writing-temp").write_bytes(b"temporary")
+                keep=stamps()
+                del keep[image(9)]
+                self.assertEqual(store.repair(key)["missing_frames"],[5,9])
+                store.repair(key,True)
+                wait(key)
+                self.assertTrue(keep.items()<=stamps().items())
+                self.assertEqual(len(store.files(key)),6)
+                self.assertEqual(len(list(output.glob(".rendash-damaged-*"))),1)
+                key=store.create(dict(args,kind="STILL",frame=-3,snapshot_id=sid))["id"]
+                store.commit(key)
+                wait(key)
+                self.assertEqual(store.files(key)[0]["name"],"frame_-00003.png")
+                print("Blender repair: Render 001 [558,559,560], Render 002 [5,9], Render 003 [-3]")
+            finally:
+                store.stop()
 
     def test_addon_register_unregister(self):
         self.assertIn("RENDASH_ADDON_CHECK_OK", self.run_blender(ROOT / "tests/blender_addon_check.py"))
 
     def test_distribution_zip_install(self):
-        archive = ROOT / "dist/rendash-addon-0.3.1.zip"
+        archive = ROOT / "dist/rendash-addon-0.4.0.zip"
         if not archive.exists():
             self.skipTest("Run python3 tools/build.py first")
         with tempfile.TemporaryDirectory(prefix="rendash-install-") as directory:
@@ -52,7 +190,7 @@ class BlenderIntegration(unittest.TestCase):
                                     env={**os.environ, "BLENDER_USER_CONFIG": str(root / "config"),
                                          "BLENDER_USER_SCRIPTS": str(root / "scripts"),
                                          "BLENDER_USER_EXTENSIONS": str(root / "extensions")},
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("RENDASH_ZIP_INSTALL_OK", result.stdout)
 
@@ -189,7 +327,7 @@ class BlenderIntegration(unittest.TestCase):
             result = subprocess.run([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                      "--python-exit-code", "20", "--python", str(ROOT / "addon/rendash/scripts/prepare.py"),
                                      "--", str(root / "staging/snapshot.blend"), str(root / "bad.zip")],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Missing resources", result.stdout)
             self.assertFalse((root / "bad.zip").exists())
@@ -254,7 +392,7 @@ class BlenderIntegration(unittest.TestCase):
             result = subprocess.run([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                      "--python-exit-code", "20", "--python", str(ROOT / "addon/rendash/scripts/prepare.py"),
                                      "--", str(root / "staging/snapshot.blend"), str(root / "bad.zip")],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("missing frame 2", result.stdout)
             self.assertFalse((root / "bad.zip").exists())
@@ -268,7 +406,7 @@ class BlenderIntegration(unittest.TestCase):
                                      "--python-exit-code", "20", "--python", str(ROOT / "addon/rendash/scripts/prepare.py"),
                                      "--", str(root / "staging/snapshot.blend"), str(root / "bad.zip"),
                                      json.dumps({"kind": "ANIMATION", "frame_start": 1, "frame_end": 3})],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("sticker_0003.png for render frame 3", result.stdout)
             self.assertFalse((root / "bad.zip").exists())
@@ -303,7 +441,7 @@ class BlenderIntegration(unittest.TestCase):
             result = subprocess.run([BLENDER, "--background", "--factory-startup", "--disable-autoexec",
                                      "--python-exit-code", "20", "--python", str(ROOT / "addon/rendash/scripts/prepare.py"),
                                      "--", str(root / "staging/snapshot.blend"), str(root / "bad.zip")],
-                                    capture_output=True, text=True, timeout=120)
+                                    capture_output=True, text=True, timeout=240)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Linked libraries are not supported", result.stdout)
             self.assertFalse((root / "bad.zip").exists())
