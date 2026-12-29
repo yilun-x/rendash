@@ -122,9 +122,14 @@ def launch(config_path, *, start_existing=True):
 
     app.bind("<MouseWheel>", scroll_settings, add="+")
     app.bind("<FocusIn>", keep_field_visible, add="+")
-    startup_path = (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/Rendash.cmd"
-                    if sys.platform == "win32" and "APPDATA" in os.environ else None)
-    login = tk.BooleanVar(value=bool(startup_path and startup_path.is_file()))
+    can_start_at_login = sys.platform == "win32" and "APPDATA" in os.environ
+    login = tk.BooleanVar(value=False)
+    if can_start_at_login:
+        from . import windows_startup
+        try:
+            login.set(windows_startup.enabled(config_path))
+        except OSError as exc:
+            messagebox.showwarning("Rendash", f"Could not check sign-in settings. Check Windows Startup Apps.\n\n{exc}")
     startup_requested = False
     trust_lan = tk.BooleanVar(value=config.trust_lan)
 
@@ -275,7 +280,7 @@ def launch(config_path, *, start_existing=True):
                         service_command(config_path), cwd=Path(__file__).resolve().parent.parent,
                         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
                         start_new_session=os.name != "nt",
-                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                     )
                 deadline = time.monotonic() + 100
                 while time.monotonic() < deadline:
@@ -309,35 +314,25 @@ def launch(config_path, *, start_existing=True):
 
     def change_login():
         nonlocal startup_requested
-        if not startup_path:
-            return
-        if not login.get():
-            startup_requested = False
-            try:
-                startup_path.unlink(missing_ok=True)
-            except OSError as exc:
-                status.set(f"Could not disable launch at sign-in. Remove Rendash.cmd from the Windows Startup folder. {exc}")
-                login.set(True)
-            return
         startup_requested = True
-        if ready:
+        if ready or not login.get():
             save_login()
+        else:
+            status.set("Click Start node to finish enabling launch at sign-in.")
 
     def save_login():
         nonlocal startup_requested
-        if not startup_requested or not startup_path:
+        if not can_start_at_login or not startup_requested:
             return
-        try:
-            startup_path.parent.mkdir(parents=True, exist_ok=True)
-            args = [arg.replace("%", "%%") for arg in service_command(config_path)]
-            workdir = str(Path(__file__).resolve().parent.parent).replace("%", "%%")
-            logfile = str(Path(config.data_dir) / "launcher.log").replace("%", "%%")
-            startup_path.write_text(f'@echo off\ncd /d "{workdir}"\n{subprocess.list2cmdline(args)} >> "{logfile}" 2>&1\n',
-                                    encoding="utf-8")
-        except OSError as exc:
-            login.set(False)
-            status.set(f"Could not enable launch at sign-in. You can still open Rendash Setup after signing in. {exc}")
         startup_requested = False
+        try:
+            windows_startup.set_enabled(config_path, login.get())
+        except OSError as exc:
+            try:
+                login.set(windows_startup.enabled(config_path))
+            except OSError:
+                login.set(False)
+            messagebox.showerror("Rendash", f"Could not update launch at sign-in. Open Rendash.exe manually until fixed.\n\n{exc}")
 
     def poll():
         nonlocal ready, checking, pending_poll
@@ -394,11 +389,11 @@ def launch(config_path, *, start_existing=True):
     stop_button.pack(side="left", padx=(8, 0))
     stop_button.state(["disabled"])
     ttk.Button(actions, text="Open logs", command=open_logs).pack(side="left", padx=8)
-    if startup_path:
+    if can_start_at_login:
         startup = ttk.Frame(frame)
         startup.grid(row=4, sticky="ew", pady=(12, 0))
         ttk.Checkbutton(startup, text="Start Rendash when I sign in", variable=login, command=change_login).pack(anchor="w")
-        ttk.Label(startup, text="Starts the render node and tray icon after you sign in to this Windows account.",
+        ttk.Label(startup, text="Starts quietly in the system tray after sign-in. Keep this Rendash folder in place.",
                   wraplength=525).pack(anchor="w", padx=(22, 0))
     access = ttk.Frame(frame)
     access.grid(row=5, sticky="ew", pady=(8, 0))

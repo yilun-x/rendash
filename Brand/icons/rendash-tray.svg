@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16">
+  <title>Rendash render node</title>
+  <g fill="none" stroke-linejoin="miter">
+    <path stroke="#15161b" stroke-width="2.9" d="M2 15V1.85H8.1A3.95 3.95 0 0 1 8.1 9.75H6.65 M4.85 15V4.55H8.1A1.25 1.25 0 0 1 8.1 7.05H6.65"/>
+    <path stroke="#fff9ef" stroke-width="1.72" d="M2 15V1.85H8.1A3.95 3.95 0 0 1 8.1 9.75H6.65 M4.85 15V4.55H8.1A1.25 1.25 0 0 1 8.1 7.05H6.65"/>
+  </g>
+  <path fill="#ff641c" d="M6.65 11.35H11.1L14.74 15H10.29Z"/>
+</svg>

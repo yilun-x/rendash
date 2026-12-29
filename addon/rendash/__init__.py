@@ -1,5 +1,5 @@
 bl_info = {
-    "name": "Rendash", "author": "Rendash contributors", "version": (0, 4, 0),
+    "name": "Rendash", "author": "Rendash contributors", "version": (0, 4, 1),
     "blender": (4, 2, 0), "location": "3D Viewport > Sidebar > Rendash",
     "description": "Render remotely. Keep creating locally.", "category": "Render",
 }
@@ -33,6 +33,7 @@ from .submission import SubmissionUnconfirmed, submit_snapshot, version_problem
 from .scripts.scene_checks import scene_problem
 
 _events = queue.Queue()
+_icons = None
 _stop = threading.Event()
 _worker_context = threading.local()
 _state = {"busy": False, "online": False, "status": "Not connected", "detail": "", "last_poll": 0,
@@ -717,6 +718,10 @@ class RENDASH_PT_panel(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "Rendash"
 
+    def draw_header(self, context):
+        if _icons:
+            self.layout.label(text="", icon_value=_icons["rendash"].icon_id)
+
     def draw(self, context):
         layout = self.layout
         p = preferences(context)
@@ -1064,7 +1069,7 @@ classes = (RENDASH_OT_dismiss, RENDASH_OT_transfer, RENDASH_OT_more, RENDASH_OT_
 
 
 def register():
-    global _stop
+    global _stop, _icons
     _stop = threading.Event()
     _state.update(root=Path(bpy.utils.user_resource("CONFIG"))/"rendash-transfers",pending=[],next_transfer=0,
                   cache=None,data={},last_seen="",busy=False, online=False, status="Not connected", detail="", last_poll=0,
@@ -1078,10 +1083,20 @@ def register():
     bpy.types.Scene.rendash_output_subfolder = StringProperty(name="Project subfolder",
         description="Optional folder inside the selected location, for example Film A/Shot 010. Save your project to remember it")
     bpy.types.WindowManager.rendash = bpy.props.PointerProperty(type=RENDASH_Settings)
+    if not bpy.app.background:
+        from bpy.utils import previews
+        _icons = previews.new()
+        try:
+            _icons.load("rendash", str(Path(__file__).with_name("rendash-mark.png")), "IMAGE")
+        except (OSError, RuntimeError) as error:
+            previews.remove(_icons)
+            _icons = None
+            print(f"Rendash: panel icon unavailable ({error}). Reinstall the add-on ZIP to restore it.")
     bpy.app.timers.register(timer, first_interval=0.2, persistent=True)
 
 
 def unregister():
+    global _icons
     _stop.set()
     if bpy.app.timers.is_registered(timer):
         bpy.app.timers.unregister(timer)
@@ -1094,3 +1109,7 @@ def unregister():
     del bpy.types.WindowManager.rendash
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    if _icons is not None:
+        from bpy.utils import previews
+        previews.remove(_icons)
+        _icons = None

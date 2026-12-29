@@ -1,5 +1,20 @@
 # Validation and workstation acceptance
 
+## 0.4.1 Windows tray and sign-in checks
+
+A Windows 11 workstation was upgraded from 0.4.0. Configuration and job history were preserved. Each check started with the node stopped.
+
+| Launch path | Time to online | Tray instances | New visible console windows observed |
+|---|---:|---:|---:|
+| Desktop shortcut to Rendash.exe | 3.80 s | 1 | 0 |
+| Saved Windows sign-in command | 4.05 s | 1 | 0 |
+
+These timings are from one PC. Window sampling may miss very brief flashes. We ran the saved sign-in command in an existing session. A full reboot and fresh sign-in remain untested.
+
+We opened the dashboard with one click, checked the right-click menu and closed the dashboard and test terminal. After disconnecting Remote Desktop, a Mac still reached the node over Tailscale and retrieved the job list. The node reported Blender 5.3 and an NVIDIA RTX GPU with OptiX.
+
+The local regression suite passed 90 checks, including 14 Blender integration tests. The 4K render below was performed on 0.4.0.
+
 ## Windows workstation test — 2026-12-18
 
 We updated a Windows render node from 0.3.1 to 0.4.0 and verified that its configuration and existing job history remained intact. The Mac used a separate Blender 5.3.0 profile with the 0.4.0 add-on and its existing Tailscale pairing. The Windows host ran Blender 5.3.0 with Cycles and NVIDIA OptiX.

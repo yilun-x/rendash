@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>Rendash</title>
+  <rect x="1" y="1" width="126" height="126" rx="29" fill="#15161b"/>
+  <path fill="none" stroke="#fff9ef" stroke-width="5.9" stroke-linejoin="miter"
+        d="M28 105V24H65A24 24 0 0 1 65 72H55 M37 105V33H65A15 15 0 0 1 65 63H55 M46 105V42H65A6 6 0 0 1 65 54H55"/>
+  <path fill="#ff641c" d="M55 79H80L105 105H80Z"/>
+</svg>

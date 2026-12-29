@@ -571,6 +571,17 @@ class JobStore(Recovery):
             except ProcessLookupError:
                 pass
 
+    def renderer_lease(self, timeout=5):
+        # Windows/Blender can still be closing the output file after an interrupted
+        # worker exits. Never inspect or quarantine frames until we own the lock.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return exclusive(self.root / "renderer.lock")
+            except (PermissionError, BlockingIOError) as exc:
+                if time.monotonic() >= deadline or self.stopping.wait(0.15):
+                    raise JobError("Another Blender worker is still writing. Wait for it to finish, then retry.") from exc
+
     def run(self):
         while not self.stopping.is_set():
             with self.lock:
@@ -580,11 +591,7 @@ class JobStore(Recovery):
                     self.update(job_id, status="Preparing", detail="Validating project package")
             if job_id:
                 try:
-                    try:
-                        lease = exclusive(self.root / "renderer.lock")
-                    except OSError as exc:
-                        raise JobError("Another Blender worker is still writing. Wait for it to finish, then retry.") from exc
-                    with lease:
+                    with self.renderer_lease():
                         self.unpack(job_id)
                         if self.get(job_id)["status"] == "Cancelled":
                             continue

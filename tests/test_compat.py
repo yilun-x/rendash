@@ -65,7 +65,7 @@ class Compat(unittest.TestCase):
                         thread.join()
 
     def test_node_zip_standalone(self):
-        archive = Path(__file__).resolve().parents[1]/"dist"/"rendash-node-0.4.0.zip"
+        archive = Path(__file__).resolve().parents[1]/"dist"/"rendash-node-0.4.1.zip"
         if not archive.exists():
             self.skipTest("Build packages first")
         import subprocess
@@ -74,7 +74,7 @@ class Compat(unittest.TestCase):
                 self.assertIsNone(z.testzip())
                 z.extractall(tmp)
             node=Path(tmp)/'Rendash-Node'
-            for name in ("Rendash Setup.cmd","Rendash Run Node.cmd","rendash_node/rendash.ico",
+            for name in ("Rendash.exe","rendash_node/rendash-tray.ico","rendash_node/rendash.ico",
                          "rendash_node/scripts/integrity.py","rendash_node/scripts/media.py"):
                 self.assertTrue((node/name).is_file())
             subprocess.run([sys.executable,"-m","rendash_node","--help"],cwd=node,capture_output=True,check=True)

@@ -120,7 +120,7 @@ class BlenderIntegration(unittest.TestCase):
                 end=time.monotonic()+150
                 while time.monotonic()<end and store.get(key)["status"] not in TERMINAL:
                     time.sleep(.1)
-                self.assertEqual(store.get(key)["status"],"Completed",store.logs(key)[-800:])
+                self.assertEqual(store.get(key)["status"],"Completed",store.get(key).get("error","")+"\n"+store.logs(key)[-800:])
             def image(n):
                 return output/("frame_%06d.png"%n)
             def stamps():
@@ -176,7 +176,7 @@ class BlenderIntegration(unittest.TestCase):
         self.assertIn("RENDASH_ADDON_CHECK_OK", self.run_blender(ROOT / "tests/blender_addon_check.py"))
 
     def test_distribution_zip_install(self):
-        archive = ROOT / "dist/rendash-addon-0.4.0.zip"
+        archive = ROOT / "dist/rendash-addon-0.4.1.zip"
         if not archive.exists():
             self.skipTest("Run python3 tools/build.py first")
         with tempfile.TemporaryDirectory(prefix="rendash-install-") as directory:

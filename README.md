@@ -1,39 +1,43 @@
 # Rendash
 
-Send a Blender scene from your Mac to a Windows workstation and save the rendered images directly into a folder on the render PC. Preview or download a result from Blender whenever you need it.
+**Render remotely. Keep creating locally.**
 
-[Download Rendash](https://github.com/yilun-x/rendash/releases/latest) · [Installation](#quick-start) · [Troubleshooting](#if-something-needs-attention)
+Work on your laptop and let your Windows PC render the scene. Rendash puts remote rendering in Blender’s sidebar, right where you choose a project and a save folder. Once the PC accepts the job, you can close Blender on your laptop.
+
+[Download Rendash](https://github.com/yilun-x/rendash/releases/latest) · [Quick start](#quick-start) · [Upgrade](docs/UPGRADE.md) · [Troubleshooting](#if-something-needs-attention)
 
 ![The Rendash sidebar in Blender showing completed renders, frame verification and download controls](docs/images/orbit-results.jpg)
 
 *Orbit Studio · Rendered on a Windows RTX workstation at 3840 × 2160. The screenshots use example paths and job states.*
 
-## What's new in 0.4.0
+## Your first remote render
 
-- Resume an interrupted upload after reopening Blender. Pause, retry or cancel without losing track of the original job.
-- Use **Render more frames** to queue new ranges from a saved project without another upload.
-- Use **Verify frames** and **Render missing frames** to repair a sequence in place. Valid frames keep their original timestamps.
-- Download individual images or a full sequence with per-file checksums and resumable transfers.
-- Open the Windows dashboard from the notification area to see the active frame, saved images and time estimates.
+Rendash is designed for individual artists, including anyone setting up remote rendering for the first time. You can leave **Advanced settings** closed. There’s no render farm to configure, account to create or command to type.
 
-[Render progress](docs/images/orbit-progress.jpg) · [Upload recovery](docs/images/orbit-recovery.jpg) · [Upgrade and rollback](docs/UPGRADE.md)
+- **Let Setup find your hardware.** It looks for Blender, suggests a network address and checks for a supported Cycles GPU. Each advanced setting explains what it changes.
+- **Connect once.** On a trusted home LAN, Blender can find and connect to a single available render PC automatically. For Tailscale, copy a private pairing code once. Rendash remembers the connection.
+- **Know when you can close the lid.** The sidebar tells you when the PC has accepted the job. Check the saved frame count later, preview an image or leave the full sequence on the PC.
+
+[Render progress](docs/images/orbit-progress.jpg) · [Upload recovery](docs/images/orbit-recovery.jpg) · [Reuse a project or repair a render](#reuse-a-project-or-repair-a-render)
+
+## What’s new in 0.4.1
+
+**Rendash.exe** starts quietly in the Windows tray after setup, including when you sign in. Click the R icon to see progress and estimated time remaining. Close the dashboard and rendering continues. Right-click the icon for settings or to exit.
+
+![Rendash app and tray icon preview on dark and light taskbars](docs/images/rendash-tray.png)
 
 ## Quick start
 
-**You need** Blender on both computers, a shared LAN or Tailscale connection,
-and Python 3.10 or newer with Tcl/Tk on Windows. Use matching Blender versions.
-We tested 0.4.0 from macOS to Windows with Blender 5.3 and a GeForce RTX 4070 Ti SUPER using OptiX. See the [test results and limitations](docs/VALIDATION.md).
+Install matching versions of Blender on both computers. The Windows PC also needs Python 3.10 or newer with Tcl/Tk. Connect the computers over a private LAN or Tailscale. The [release page](https://github.com/yilun-x/rendash/releases/latest) has both ZIPs. Use the node on the render PC and the add-on on the computer you work on.
 
-Use **0.4.0 on both computers** for resumable transfers, reusable snapshots and frame repair. Build the ZIP files with `python3 tools/build.py` or use
-the distribution packages.
+**Upgrading from 0.4.0?** You can keep the existing Blender add-on. [Update the Windows node](docs/UPGRADE.md) to get the new launcher.
 
-1. **Windows** · Extract `rendash-node-0.4.0.zip` to a permanent folder and open
-   **Rendash Setup.cmd**. Setup looks for Blender, proposes a Tailscale or LAN address,
-   and selects a supported Cycles GPU. For your own private LAN, enable **Trust this
-   LAN** and click **Start node**. For Tailscale or token-protected access, leave it
+1. **Windows** · Extract `rendash-node-0.4.1.zip` to a permanent folder and open
+   **Rendash.exe**. On first use, Setup looks for Blender, proposes a Tailscale or LAN address,
+   and selects a supported Cycles GPU. If you trust every device on your home network, enable **Trust this LAN** and click **Start node**. Devices on the same subnet can then submit jobs, cancel renders and download results without a code. For Tailscale or token-protected access, leave it
    off, click **Start node**, and then **Copy pairing code** when ready.
 2. **Mac** · In Blender, open **Edit → Preferences → Add-ons → Install from Disk**.
-   Select `rendash-addon-0.4.0.zip`, enable **Rendash**, then open **N → Rendash**
+   Select `rendash-addon-0.4.1.zip`, enable **Rendash**, then open **N → Rendash**
    in the 3D Viewport. With **Trust this LAN** enabled, the sidebar discovers the
    node on the same subnet. A single discovered node connects automatically. If several appear,
    click the one you want. For code-based access, transfer the code via your private
@@ -43,6 +47,8 @@ the distribution packages.
    shows **Accepted · You can close Blender**, the Windows node owns the job. You can quit Blender or shut down the submitting Mac, even while the job is queued. Keep the Windows node awake and running. Reopen Blender and reconnect to see progress or saved images. Select the job and
    choose **View Results** to preview or download files.
 
+### Using the Windows tray
+
 Only the submitting computer needs the Blender add-on. After setup displays
 **Ready to pair**, close Setup and use the Rendash icon near the Windows clock.
 Click the icon to open the dashboard and see jobs, progress, saved frames and
@@ -51,7 +57,10 @@ estimated remaining time when available. Right-click for **Open Dashboard**,
 icon is hidden. **Exit Rendash** stops the node when it is idle. If an upload
 or a queued or running render is in progress, wait for it to finish, then try
 again. To start the node at sign-in, check **Start Rendash when I sign in** and
-keep the extracted folder in place.
+keep the extracted folder in place. After setup, opening **Rendash.exe** starts the
+node directly in the tray. Opening it again brings up the dashboard. You can
+close the dashboard and settings without stopping a render. If you need to
+inspect settings before launching a node, use `Rendash.exe --settings`.
 
 ## Save on the render PC
 
@@ -92,7 +101,8 @@ See [Upgrade and rollback](docs/UPGRADE.md) before moving an existing node.
 | What you see | What to do |
 | --- | --- |
 | Setup cannot find Blender | Install Blender or choose `blender.exe` under **Advanced settings → Browse**. |
-| Node did not start | Open **Open logs** in Setup and check `launcher.log`. Check Blender's path and whether another Rendash node is using the port. |
+| A console opens when Windows starts | Replace shortcuts that point to a legacy `.cmd` file with a shortcut to **Rendash.exe**. Check **Startup Apps** for older copies. |
+| Node did not start | Choose **Open logs** in Settings and check `server.log` or, for starts from Settings, `launcher.log`. Check Blender's path and whether another Rendash node is using the port. |
 | Mac cannot reach the node | Check for **Ready to pair** on Windows, verify both computers use the same LAN or Tailscale network, then click **Reconnect**. If the node's address changed, update **Listen on IP** and pair again. |
 | LAN search finds no nodes | Enable **Trust this LAN** and start the node. Both devices must be on the same subnet. Your Windows firewall or router may block multicast. Check UDP 9486 on the LAN, or use a pairing code over Tailscale. Direct pairing works independently of multicast discovery. |
 | Pairing code is invalid or rejected | Copy a fresh code from the Windows Setup window. Keep it private because it grants job access. |
@@ -106,11 +116,13 @@ See [Upgrade and rollback](docs/UPGRADE.md) before moving an existing node.
 
 Use **Stop node** in Setup or **Exit Rendash** from the tray before replacing its
 program files. For a console node, press Ctrl+C in its window.
-Extract the new Windows package and open **Rendash Setup.cmd**. Settings and jobs
+Extract the new Windows package and open **Rendash.exe**. Settings and jobs
 are stored separately under `%LOCALAPPDATA%\Rendash` unless you chose another task
 folder. Setup keeps an existing Blender selection until you select a different
-executable. If you moved the package and already used start at sign-in, turn that
-option off and back on in the new Setup to update its path. The 0.4.0 node accepts older clients. Update both ends for recovery.
+executable. The first successful launch migrates the standard legacy
+`Rendash.cmd` sign-in entry to the new executable for the current Windows user.
+If sign-in was off, it stays off. Replace any personal shortcuts that still
+open the old folder or a command file. The 0.4.0 Blender add-on remains compatible.
 
 Keep **Advanced settings** closed for the standard workflow. Open it to choose a
 specific Blender version, interface, port, GPU backend, or storage drive. Manual
@@ -146,8 +158,8 @@ connection fields remain available under **Connection settings** in Blender.
 - One worker per node, one Blender process at a time. Cancellation terminates the
   process tree, then marks the task Cancelled. Partial frames may be downloaded.
 - On startup the node checks committed work, its snapshot and output folder before rendering missing images. Legacy interrupted renders without verification records require review.
-- No multi-node splitting, shared-resource root mapping, auto installer, executable
-  Windows distribution, TLS server, cloud, accounts, billing or pre-login service.
+- No multi-node splitting, shared-resource root mapping, auto installer, bundled Python runtime,
+  TLS server, cloud, accounts, billing or pre-login service.
 - Default upload limit: **10 GiB**; unpacked project limit: **20 GiB**. The client
   and server stream data in bounded chunks. The legacy archive route still needs temporary space on the node.
 - Tasks are retained until manually removed. To reclaim space, stop the node and
@@ -190,6 +202,14 @@ Optional real Blender integration (background rendering and add-on registration)
 ```sh
 RENDASH_BLENDER=/Applications/Blender.app/Contents/MacOS/Blender python3 -m unittest discover -s tests -v
 ```
+
+See [test results and limitations](docs/VALIDATION.md) for the Windows and Blender checks.
+
+The distribution includes the Windows GUI launcher. To rebuild it after editing
+`tools/windows/Launcher.cs` or changing the icon, use `python3 tools/build_launcher.py`
+with a .NET SDK and .NET Framework 4.8 reference assemblies. Set
+`RENDASH_FRAMEWORK_REFS` to the folder containing mscorlib.dll when necessary.
+Run `python3 tools/build.py` afterwards.
 
 Manual CLI setup for development:
 
