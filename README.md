@@ -4,7 +4,7 @@
 
 Work on your laptop and let your Windows PC render the scene. Rendash puts remote rendering in Blender’s sidebar, right where you choose a project and a save folder. Once the PC accepts the job, you can close Blender on your laptop.
 
-[Download Rendash](https://github.com/yilun-x/rendash/releases/latest) · [Quick start](#quick-start) · [Upgrade](docs/UPGRADE.md) · [Troubleshooting](#if-something-needs-attention)
+[Website · 9 languages](https://metalab.cc/rendash/) · [Download Rendash](https://github.com/yilun-x/rendash/releases/latest) · [Quick start](#quick-start) · [Upgrade](docs/UPGRADE.md) · [Troubleshooting](#if-something-needs-attention)
 
 ![The Rendash sidebar in Blender showing completed renders, frame verification and download controls](docs/images/orbit-results.jpg)
 
